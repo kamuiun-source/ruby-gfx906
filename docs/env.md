@@ -64,8 +64,6 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
 | `G9_PCHUNK` | `1024` (halved until it fits) | Prefill chunk in tokens. Set exactly, there is no automatic shrink. `0` or ≤ 5 turns off GEMM prefill. | Memory-tight setups, or chunk-size experiments. | opt-in |
-| `G9_MMQ_MXFP4` | unset | `1` enables MMQ for eligible MXFP4 MoE expert matrices during prefill. `0` or unset uses the existing kernel. Pass `-e G9_MMQ_MXFP4=1` to Docker. See the [MI50 A/B results](../bench/qwen4-mxfp4-mmq.md). | A/B with MXFP4 experts. | opt-in |
-| `G9_MMQ_MXFP4_LOG` | unset | `1` logs the first MXFP4 MMQ launch and its tile width. | Verify the selected kernel. | debug |
 | `G9_PF_MIN` | `26` | Prompts (or prompt pieces) shorter than this many tokens prefill with forward_n chunks (~16 ms a token) instead of the GEMM path, which converts every weight to int8 first and has a ~0.42 s floor. The two cross at 24-26 tokens on UD and Q4_K_M. `0`: always GEMM. | Tune the short-prompt cutover. | default |
 | `G9_GEMM_I8` | on | `0` turns off the int8 (dot4) GEMM and uses fp16 dequant + rocBLAS. | A/B, or a type the int8 path gets wrong. | debug |
 | `G9_GEMM_V3` | on | Int8 GEMM groups whose types all have a per-superblock scale (the 256-weight K-quants and IQ types) keep int8 per-16 sub-scales plus one fp32 scale a superblock instead of fp32 per-16 scales (less to write while converting weights, less to read in the GEMM). `0`: the fp32 per-16 path. | A/B. | debug |
