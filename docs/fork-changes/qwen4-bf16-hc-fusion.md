@@ -82,3 +82,44 @@ The earlier three-column measurement used the same workload with that
 optimization enabled on its own. Generated text matched byte for byte
 in all fusion A/B runs and matched the three-column output. Both enabled
 runs logged a fused launch.
+
+## Q4_K_M with both LoRAs on MI50
+
+For a Q4_K_M server already using the
+[router and FFN fusion settings](qwen4-k-moe-ffn.md), add both Docker
+options before the image name.
+
+```bash
+-e G9_HC_BF16_FUSE=1 -e G9_HC_BF16_FUSE_NT3=1
+```
+
+Set both to `0` for the baseline. Both runs keep
+`G9_QWEN4_K_MOE_FUSE=1` and `G9_QWEN4_K_MOE_FFN=1`. Setting
+`G9_HC_BF16_FUSE_LOG=1` adds the two startup-run dispatch markers.
+
+Measured on 2026-12-07 on one MI50 32 GiB with dealignai
+Qwen4-35B-A3B Q4_K_M, split PLE, HanaLLM attention LoRA, LPFchan
+output LoRA, external Q8_0 MTP at depth 2, and HIP Vision. The API
+server used a 131,072-token context, F16 KV, and a 2,048-token
+prefill chunk. Both arms used the same binary.
+
+The numerical probe used a fixed 569-token prefix and three fixed
+continuation tokens. All 248,320 logits matched bit for bit for each
+of the eight rows: one prefill, three direct decode, one MTP draft,
+and three MTP verification rows. With both flags enabled, ROCm tracing
+recorded 243 single-token BF16 HC up/mix launches and 81 three-token
+weight-sharing launches. It also recorded 80 fused Q4_K FFN down/sum
+launches and 80 fused Q6_K FFN down/sum launches.
+
+| Text workload | Both off (tok/s) | Both on (tok/s) |
+| --- | ---: | ---: |
+| Japanese story | 64.19 | 73.92 |
+| English essay | 85.38 | 98.53 |
+| Python code | 100.38 | 115.65 |
+| Mean of all nine runs | 83.32 | 96.03 |
+
+After warm-up, each workload ran three times per setting with greedy
+decoding, seed 12345, and 128 generated tokens. The combined change
+improved the mean by 15.3%. All nine corresponding text outputs,
+MTP cycle counts, and draft acceptance summaries matched. The image
+request also returned the same answer in both conditions.
