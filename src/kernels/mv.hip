@@ -762,6 +762,7 @@ bool mv_mmq_items(const DevMat & W, const int * items, int n, const void * y, in
 }
 
 static int ids_waves(const V4Layout & L);
+#include "mv_mxfp4_gate_up.inc"
 
 bool mv_q8_ids2(const DevMat & A, const DevMat & B, const int * ids, int nz, const void * y, int64_t yz, float * oa, float * ob, int64_t oz,
                 hipStream_t s) {
@@ -770,8 +771,9 @@ bool mv_q8_ids2(const DevMat & A, const DevMat & B, const int * ids, int nz, con
     if (off || L.row || B.L.row || !A.quant() || nz < 1 || A.L.type != B.L.type || A.L.N != B.L.N || A.L.K != B.L.K ||
         A.L.mat_bytes != B.L.mat_bytes || A.L.rg_bytes != B.L.rg_bytes || A.L.n_rg != B.L.n_rg) return false;
     const int S = ids_waves(L);
-    const dim3 grid((unsigned) L.n_rg, 1, (unsigned) (2 * nz));
     const block_q8_1 * yb = (const block_q8_1 *) y;
+    if (mxfp4_gate_up(A, B, ids, nz, yb, yz, oa, ob, oz, S, s)) return true;
+    const dim3 grid((unsigned) L.n_rg, 1, (unsigned) (2 * nz));
     switch (L.type) {
 #define C(T) case T:         if constexpr (Fast<T>::ok) { if (!g_generic) { k_mv_fast_ids2<T><<<grid, 64 * S, S * 64 * sizeof(float), s>>>(A.d, B.d, L.mat_bytes, ids, nz,             yb, yz, oa, ob, oz, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes); return true; } }         k_mv_q8_ids2<T><<<grid, 64 * S, S * 64 * sizeof(float), s>>>(A.d, B.d, L.mat_bytes, ids, nz, yb, yz, oa, ob, oz, (int) L.N, (int) L.nsb_full,             L.rem, L.W_tail, L.rg_bytes); return true;
         C(GGML_TYPE_Q4_0) C(GGML_TYPE_Q4_1) C(GGML_TYPE_Q5_0) C(GGML_TYPE_Q5_1) C(GGML_TYPE_Q8_0) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0)
