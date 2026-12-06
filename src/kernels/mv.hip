@@ -762,7 +762,9 @@ bool mv_mmq_items(const DevMat & W, const int * items, int n, const void * y, in
 }
 
 static int ids_waves(const V4Layout & L);
+#include "mv_mxfp4_ids_common.inc"
 #include "mv_mxfp4_gate_up.inc"
+#include "mv_mxfp4_down.inc"
 
 bool mv_q8_ids2(const DevMat & A, const DevMat & B, const int * ids, int nz, const void * y, int64_t yz, float * oa, float * ob, int64_t oz,
                 hipStream_t s) {
@@ -807,6 +809,7 @@ bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_
     if (ids_log) fprintf(stderr, "ids %s N %lld nsb %lld rem %d n_rg %lld S %d\n", ggml_type_name(L.type), (long long) L.N, (long long) L.nsb_full, L.rem, (long long) L.n_rg, S);
     const dim3 grid((unsigned) L.n_rg, 1, (unsigned) nz);
     const block_q8_1 * yb = (const block_q8_1 *) y;
+    if (mxfp4_down(W, ids, nz, yb, yz, out, oz, S, s)) return true;
     switch (L.type) {
 #define C(T) case T: \
         if constexpr (Fast<T>::ok) { if (!g_generic) { k_mv_fast_ids<T><<<grid, 64 * S, S * 64 * sizeof(float), s>>>(W.d, L.mat_bytes, ids, yb, yz, out, oz, \
