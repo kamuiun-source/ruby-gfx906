@@ -40,6 +40,27 @@ weight matrices measured a mean of 26.85 µs for the original fused
 up/mix kernel and 17.18 µs with three-token sharing. This measurement
 covers the up/mix kernel only.
 
+### End-to-end MI50 A/B for three-token sharing
+
+Measured on 2026-12-06 on one Instinct MI50 32 GiB (gfx906) using the
+same `f3589e8` binary and short prompt in both conditions. The run used
+the [Qwen4 MXFP4 trunk and PLE GGUFs](qwen4-mxfp4-mmq.md), 512 input
+tokens, 128 output tokens, a 131,072-token context, F16 KV, MTP depth 2,
+temperature 0, and seed 12345. BF16 HC fusion, MXFP4 prefill MMQ,
+gate/up, down, and router fusion were enabled throughout. After a
+warm-up run, `G9_HC_BF16_FUSE_NT3` was toggled off/on/on/off with
+warm PLE pages.
+
+| Three-token sharing | Decode throughput by run | Mean decode throughput | Mean MTP verify body per cycle |
+|---|---:|---:|---:|
+| Off | 150.1, 144.1 tok/s | 147.1 tok/s | 14.97 ms |
+| On | 157.2, 157.2 tok/s | 157.2 tok/s | 13.78 ms |
+
+Three-token sharing improved mean decode throughput by 6.9%.
+Generated text matched byte for byte across all four runs. Each run
+used 47 MTP cycles with 87.2% draft acceptance. The three-token launch
+marker appeared in both enabled runs.
+
 ## MI50 A/B
 
 Measured on 2026-12-06 on one Instinct MI50 32 GiB (gfx906) with the
