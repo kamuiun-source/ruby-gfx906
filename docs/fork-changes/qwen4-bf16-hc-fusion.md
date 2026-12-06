@@ -21,6 +21,25 @@ enabled, eligible calls use fusion. The
 [three-column BF16 matvec](qwen4-bf16-hc-nt3.md) can still handle eligible
 matvec calls on the fallback path.
 
+## Three-token weight sharing in the fused mixer
+
+Set `G9_HC_BF16_FUSE_NT3=1` together with `G9_HC_BF16_FUSE=1` to
+share the BF16 up-projection weight loads across all three tokens in
+eligible MTP verification batches. For Docker, pass both with `-e`.
+The existing fused down projection already shares its weights across
+tokens. Leave `G9_HC_BF16_FUSE_NT3` unset or set it to `0` to compare
+against the original fused mixer. Other token counts use the original
+fused mixer. With `G9_HC_BF16_FUSE_LOG=1`, the first three-token launch
+logs `Qwen4 HC: launched fused BF16 mixer with 3-token up weight sharing`.
+
+An MI50 kernel-level comparison with synthetic BF16 weights and FP32
+inputs matched all 6,144 FP32 mix values and all 192 Q8_1 blocks
+bit for bit, with and without inject. All 12 FP32 inject values also
+matched bit for bit. A HIP-event measurement rotating through eight
+weight matrices measured a mean of 26.85 µs for the original fused
+up/mix kernel and 17.18 µs with three-token sharing. This measurement
+covers the up/mix kernel only.
+
 ## MI50 A/B
 
 Measured on 2026-12-06 on one Instinct MI50 32 GiB (gfx906) with the

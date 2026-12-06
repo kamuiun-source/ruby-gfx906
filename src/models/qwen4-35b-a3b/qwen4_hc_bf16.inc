@@ -95,6 +95,8 @@ __global__ void __launch_bounds__(hc_bf16_up_threads) k_q4_hc_bf16_up_mix(const 
     }
 }
 
+#include "qwen4_hc_bf16_nt3.inc"
+
 // The fixed geometry uses the maximum reference wave count for each shape.
 // Fall back if a tune entry or G9_WAVES lowered it.
 static bool q4_hc_bf16_reference_waves(const V4Layout & L, int waves) {
@@ -135,8 +137,11 @@ bool Qwen35::q4_hc_bf16(const std::string & p, const DevMat & Wd, const DevMat &
         case 3: k_q4_hc_bf16_down<3><<<down_grid, 64, 0, st_>>>(Wd.mat(0), d.rg_bytes, normalized, partial, rows); break;
         case 4: k_q4_hc_bf16_down<4><<<down_grid, 64, 0, st_>>>(Wd.mat(0), d.rg_bytes, normalized, partial, rows); break;
     }
-    k_q4_hc_bf16_up_mix<<<dim3(Q4_E / 64, nt), hc_bf16_up_threads, 0, st_>>>(
-        Wu.mat(0), u.rg_bytes, partial, normalized, rows, inject ? inj : nullptr, xn_.as<float>(), q8);
+    if (!q4_hc_bf16_launch_nt3(Wu.mat(0), u.rg_bytes, partial, normalized, rows, nt,
+                              inject ? inj : nullptr, xn_.as<float>(), q8, st_)) {
+        k_q4_hc_bf16_up_mix<<<dim3(Q4_E / 64, nt), hc_bf16_up_threads, 0, st_>>>(
+            Wu.mat(0), u.rg_bytes, partial, normalized, rows, inject ? inj : nullptr, xn_.as<float>(), q8);
+    }
     q8_src_ = xn_.as<float>();
 
     static const bool logged = [] {
