@@ -492,5 +492,6 @@ float * Qwen35::q4_qkvz(int il) {
     const float * x = xn_.as<float>();
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, c.n_embd, 1, st_); q8_src_ = x; }
     mvq(*Wm, qkv_.as<float>());
+    q4_add_qkvz_attention_lora(il, x, qkv_.as<float>(), 1, Wm->L.N);
     return qkv_.as<float>() + C;
 }

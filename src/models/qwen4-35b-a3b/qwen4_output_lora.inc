@@ -1,37 +1,4 @@
 // Output-only GGUF LoRA for the Qwen4 trunk and its shared MTP head.
-static constexpr int q4_lora_threads = 128;
-static constexpr int q4_lora_max_rank = 32;
-
-__global__ void k_q4_lora_project(const __half * a, const float * hidden, float * projected,
-                                  int width, int rank) {
-    const int component = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
-    a += (size_t) component * width;
-    hidden += (size_t) row * width;
-    float sum = 0.f;
-    for (int i = lane; i < width; i += q4_lora_threads)
-        sum = fmaf(__half2float(a[i]), hidden[i], sum);
-
-    __shared__ float partial[q4_lora_threads];
-    partial[lane] = sum;
-    for (int stride = q4_lora_threads / 2; stride > 0; stride /= 2) {
-        __syncthreads();
-        if (lane < stride) partial[lane] += partial[lane + stride];
-    }
-    if (lane == 0) projected[row * rank + component] = partial[0];
-}
-
-__global__ void k_q4_lora_add(const __half * b, const float * projected, float * logits,
-                              int stride, int count, int rank, float scale) {
-    const int token = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
-    if (token >= count) return;
-    const float * p = projected + row * rank;
-    float delta = 0.f;
-    for (int i = 0; i < rank; ++i)
-        delta = fmaf(__half2float(b[(size_t) i * stride + token]), p[i], delta);
-    float & logit = logits[(size_t) row * count + token];
-    logit = fmaf(scale, delta, logit);
-}
-
 struct Qwen4OutputLora {
     DevBuf a, b, projected;
     int rank;
@@ -86,7 +53,7 @@ void Qwen35::q4_add_output_lora(const float * hidden, float * logits, int rows, 
     k_q4_lora_project<<<dim3(lora.rank, rows), q4_lora_threads, 0, st_>>>(
         lora.a.as<__half>(), hidden, lora.projected.as<float>(), c_.n_embd, lora.rank);
     k_q4_lora_add<<<dim3((count + 255) / 256, rows), 256, 0, st_>>>(
-        lora.b.as<__half>(), lora.projected.as<float>(), logits, c_.n_vocab, count, lora.rank, lora.scale);
+        lora.b.as<__half>(), lora.projected.as<float>(), logits, c_.n_vocab, count, count, lora.rank, lora.scale);
 }
 
 void Qwen35::q4_output(const float * hidden, float * logits, int rows) {

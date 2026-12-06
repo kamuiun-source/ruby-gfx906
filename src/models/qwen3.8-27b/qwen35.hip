@@ -3,6 +3,7 @@
 // drift. Order of a layer, from llama.cpp src/models/qwen35.cpp:
 //   x += mixer(rms(x) * attn_norm); x += mlp(rms(x) * post_attention_norm); logits = output(rms(x) * output_norm)
 #include "qwen35.h"
+#include "qwen4_attention_lora.h"
 #include "gemm.h"
 #include <cstdio>
 #include <cstdlib>
@@ -1972,7 +1973,9 @@ __global__ void k_moe_out(const float * __restrict__ dn, int K, int n, const flo
 
 static std::string L(int il, const char * n) { return "blk." + std::to_string(il) + "." + n; }
 
+#include "qwen4_lora_kernels.inc"
 #include "qwen4_output_lora.inc"
+#include "qwen4_attention_lora.inc"
 
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : f_(f), c_(c), o_(o) {
     q4_output_lora_ = load_q4_output_lora(f, c);
@@ -2067,6 +2070,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
         if (pemb_t_) fprintf(stderr, "qwen4: n-gram table %s, %.2f GB (host mmap)\n", pf_ ? pf_->path().c_str() : f.path().c_str(), pemb_t_->nbytes / 1e9);
         if (o.n_slots > 1) throw std::runtime_error("qwen4: n_slots > 1 not drafted (PLE / indexer state per slot)");
     }
+    q4_load_attention_lora();
     const int hd = c.head_dim;
     kvq8_ = o.kv_q8 || (getenv("G9_KV") && !strcmp(getenv("G9_KV"), "q8_0"));
     if (kvq8_ && (c.head_dim != 256 || c.n_head / c.n_head_kv > 8)) throw std::runtime_error("qwen35: q8_0 KV needs head_dim 256, gqa <= 8");
@@ -2278,6 +2282,8 @@ void Qwen35::mvm(std::initializer_list<std::pair<std::string, float *>> mo, cons
     }
     if (!ok) { for (auto & p : mo) mv(p.first, x, K, p.second, nt); return; }
     gemm_->run_multi(W, n, x, K, out, nt);
+    if (q4_attention_lora_)
+        for (const auto & p : mo) q4_add_attention_lora(p.first, x, p.second, nt, M(p.first).L.N);
 }
 
 void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * out, int nt) {
@@ -2289,12 +2295,14 @@ void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * ou
     }
     if (nt > mv_cols_) {   // prefill chunk: fp16 dequant + rocBLAS
         gemm_->run(W, x, K, out, W.L.N, nt);
-        return;
+    } else if (!W.quant()) {
+        mv_f32(W, 0, x, K, out, W.L.N, nt, st_);
+    } else {
+        if (q8_src_ != x) { quantize_q8_1(x, q8_.p, K, nt, st_); q8_src_ = x; }
+        if (nt == 1) mvq(W, out);
+        else mv_q8(W, 0, q8_.p, K / QK8, out, W.L.N, nt, st_);
     }
-    if (!W.quant()) { mv_f32(W, 0, x, K, out, W.L.N, nt, st_); return; }
-    if (q8_src_ != x) { quantize_q8_1(x, q8_.p, K, nt, st_); q8_src_ = x; }
-    if (nt == 1) mvq(W, out);
-    else mv_q8(W, 0, q8_.p, K / QK8, out, W.L.N, nt, st_);
+    q4_add_attention_lora(name, x, out, nt, W.L.N);
 }
 
 int Qwen35::mv_split(const std::string & name, const float * x, int64_t K, float * out) {
@@ -2332,6 +2340,7 @@ void Qwen35::layer_gdn(int il) {
             Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, Hk, c.eps, 1.0f / sqrtf((float) SV));
         const DevMat & Wo = M(L(il, "ssm_out.weight"));
         mv_q8(Wo, 0, q8b_.p, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, 1, st_);
+        q4_add_attention_lora(L(il, "ssm_out.weight"), gn_.as<float>(), t_.as<float>(), 1, Wo.L.N);
         return;
     }
     const int kb = mv_split(L(il, "ssm_beta.weight"), xn_.as<float>(), E, beta_.as<float>());     // tiny N: split K over blocks
@@ -2646,6 +2655,7 @@ void Qwen35::layer_gdn_n(int il, int nt) {
         const float * x = xn_.as<float>();
         if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
         mv_q8(*Wm, 0, q8_.p, E / QK8, qkvs, Wm->L.N, nt, st_);
+        q4_add_qkvz_attention_lora(il, x, qkvs, nt, Wm->L.N);
         qst = zst = Wm->L.N; zp = qkvs + c.conv_dim();
     } else {
         mv(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkvs, nt);
@@ -2678,6 +2688,7 @@ void Qwen35::layer_gdn_n(int il, int nt) {
     }
     const DevMat & Wo = M(L(il, "ssm_out.weight"));
     mv_q8(Wo, 0, q8b_.p, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, nt, st_);
+    q4_add_attention_lora(L(il, "ssm_out.weight"), gn_.as<float>(), t_.as<float>(), nt, Wo.L.N);
 }
 
 void Qwen35::layer_gdn_pf(int il, int nt) {
