@@ -121,7 +121,7 @@ private:
     int & st_np(int s) { return s == slot_ ? n_past_ : park_[s].n_past; }
     int & st_po(int s) { return s == slot_ ? pos_off_ : park_[s].pos_off; }
     int mv_cols_ = NMAX;                   // matvec (not GEMM) up to this many columns (decode_batch: BMAX)
-    void mv(const std::string & name, const float * x, int64_t K, float * out, int nt = 1);   // quantise x (if needed) + matvec
+    void mv(const std::string & name, const float * x, int64_t K, float * out, int nt = 1, bool add_lora = true);   // quantise x (if needed) + matvec
     // several matrices on the same x; a prefill chunk runs them as one GEMM (G9_GEMM_NOFUSE=1: separately)
     void mvm(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt);
     void mvq(const DevMat & W, float * out);
@@ -193,6 +193,8 @@ private:
     std::unique_ptr<Qwen4AttentionLora> q4_attention_lora_;
     void q4_load_attention_lora();
     void q4_add_attention_lora(const std::string & name, const float * x, float * out, int rows, int stride);
+    bool q4_try_qkvz_lora(int layer, const float * x, float * qkv, float * z, int rows,
+                         int qkv_stride, int z_stride, bool project_base);
     void q4_add_qkvz_attention_lora(int layer, const float * x, float * out, int rows, int stride);
     std::unique_ptr<Qwen4OutputLora> q4_output_lora_;
     void q4_output(const float * hidden, float * logits, int rows = 1);

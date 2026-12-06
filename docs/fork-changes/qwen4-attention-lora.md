@@ -53,3 +53,42 @@ gardening and translation prompts. Its gardening answer reached the
 640-token request cap. With both adapters, the server correctly answered
 `青い円です。` for the 1920 × 1080 vision fixture and logged ROCm encoding
 and MTP cycles. This was a small output check on the dealignai fine-tune.
+
+## Batched DeltaNet QKV/Z adapters
+
+Set `G9_ATTENTION_LORA_QKVZ_FUSE=1` before startup to batch the QKV and Z
+LoRAs in eligible short decode and MTP batches. For Docker, pass
+`-e G9_ATTENTION_LORA_QKVZ_FUSE=1` before the image name. The flag defaults
+to off. Set it to `0` or omit it to use the existing launches. Keep
+`G9_ATTENTION_LORA` set to load the adapter.
+
+The two low-rank projections share one launch and the two output
+additions share another. Each adapter retains its own FP32 intermediate
+and the same reduction and FMA order. Dispatch supports both separate
+base QKV/Z projections and the existing merged base projection.
+The original path handles wide batches and layers with only one of the
+two adapters.
+
+### MI50 QKV/Z batching A/B
+
+The test used the same 512 prompt token IDs, 128 generated tokens,
+MTP width 2, F16 KV, and a 131,072-token context. Both HanaLLM and
+LPFchan remained enabled, as did MoE router/FFN fusion and the BF16
+HyperConnections fusion with three-token weight sharing.
+
+All 248,320 logits per row matched bit for bit on eight rows: one
+prefill, three direct decode, one draft, and three verification.
+For a three-token verification, ROCm tracing counted 120 to 60
+QKV/Z adapter launches and 260 to 200 total HanaLLM launches.
+The summed GPU time for the HanaLLM kernels went from 2.45 to
+1.93 ms in that trace.
+
+| QKV/Z batching | Decode trials (tok/s) | Mean (tok/s) | Median (tok/s) |
+| --- | --- | ---: | ---: |
+| Off | 115.7, 122.0, 121.7, 121.6 | 120.25 | 121.65 |
+| On | 124.9, 124.6, 124.4, 124.3 | 124.55 | 124.50 |
+
+The trial order was off/on/on/off followed by on/off/off/on. Mean
+decode throughput improved by 3.6% and median throughput by
+2.3%. All eight runs returned the same text and used
+48 MTP cycles with an 85.4% draft acceptance rate.

@@ -2289,11 +2289,11 @@ void Qwen35::mvm(std::initializer_list<std::pair<std::string, float *>> mo, cons
         for (const auto & p : mo) q4_add_attention_lora(p.first, x, p.second, nt, M(p.first).L.N);
 }
 
-void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * out, int nt) {
+void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * out, int nt, bool add_lora) {
     const DevMat & W = M(name);
     if (W.L.K != K) throw std::runtime_error("qwen35: " + name + " K mismatch");
     if (nt > mv_cols_ && (!gemm_ || !dq_supported(W.L.type) || W.L.K % 32)) {   // no dequant for this type: matvecs, NMAX columns a launch
-        for (int r = 0; r < nt; r += NMAX) mv(name, x + (size_t) r * K, K, out + (size_t) r * W.L.N, std::min(NMAX, nt - r));
+        for (int r = 0; r < nt; r += NMAX) mv(name, x + (size_t) r * K, K, out + (size_t) r * W.L.N, std::min(NMAX, nt - r), add_lora);
         return;
     }
     if (nt > mv_cols_) {   // prefill chunk: fp16 dequant + rocBLAS
@@ -2305,7 +2305,7 @@ void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * ou
         if (nt == 1) mvq(W, out);
         else mv_q8(W, 0, q8_.p, K / QK8, out, W.L.N, nt, st_);
     }
-    q4_add_attention_lora(name, x, out, nt, W.L.N);
+    if (add_lora) q4_add_attention_lora(name, x, out, nt, W.L.N);
 }
 
 int Qwen35::mv_split(const std::string & name, const float * x, int64_t K, float * out) {
@@ -2323,9 +2323,11 @@ void Qwen35::layer_gdn(int il) {
     const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state;
     float * zp = q4_qkvz(il);   // qwen4: one launch for both views
     if (!zp) {
-        mv(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkv_.as<float>());
-        mv(L(il, "attn_gate.weight"), xn_.as<float>(), E, z_.as<float>());
         zp = z_.as<float>();
+        if (!q4_try_qkvz_lora(il, xn_.as<float>(), qkv_.as<float>(), zp, 1, c.conv_dim(), c.ssm_inner, true)) {
+            mv(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkv_.as<float>());
+            mv(L(il, "attn_gate.weight"), xn_.as<float>(), E, zp);
+        }
     }
     const DevMat & Wa = M(L(il, "ssm_alpha.weight")), & Wb = M(L(il, "ssm_beta.weight"));
     const bool fq8 = Wa.L.type == GGML_TYPE_Q8_0 && Wb.L.type == GGML_TYPE_Q8_0, fbf = Wa.L.type == GGML_TYPE_BF16 && Wb.L.type == GGML_TYPE_BF16,
@@ -2666,9 +2668,9 @@ void Qwen35::layer_gdn_n(int il, int nt) {
         mv_q8(*Wm, 0, q8_.p, E / QK8, qkvs, Wm->L.N, nt, st_);
         q4_add_qkvz_attention_lora(il, x, qkvs, nt, Wm->L.N);
         qst = zst = Wm->L.N; zp = qkvs + c.conv_dim();
-    } else {
+    } else if (!q4_try_qkvz_lora(il, xn_.as<float>(), qkvs, zp, nt, qst, zst, true)) {
         mv(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkvs, nt);
-        mv(L(il, "attn_gate.weight"), xn_.as<float>(), E, z_.as<float>(), nt);
+        mv(L(il, "attn_gate.weight"), xn_.as<float>(), E, zp, nt);
     }
     // k_gdn_commit reads every layer's saved rows at one stride (qst_): the merged path must hold for all GDN layers or none
     if (r > 0 && qst != qst_) throw std::runtime_error("qwen35: forward_n qkv row stride differs between GDN layers (G9_QKVZ_N=0)");

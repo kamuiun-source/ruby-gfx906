@@ -55,8 +55,12 @@ void Qwen35::q4_add_attention_lora(const std::string & name, const float * x, fl
     }
 }
 
+#include "qwen4_qkvz_lora_fusion.inc"
+
 void Qwen35::q4_add_qkvz_attention_lora(int layer, const float * x, float * out, int rows, int stride) {
     if (!q4_attention_lora_) return;
+    float * z = out + c_.conv_dim();
+    if (q4_try_qkvz_lora(layer, x, out, z, rows, stride, stride, false)) return;
     q4_add_attention_lora(L(layer, "attn_qkv.weight"), x, out, rows, stride);
-    q4_add_attention_lora(L(layer, "attn_gate.weight"), x, out + c_.conv_dim(), rows, stride);
+    q4_add_attention_lora(L(layer, "attn_gate.weight"), x, z, rows, stride);
 }
