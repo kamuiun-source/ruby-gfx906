@@ -9,3 +9,4 @@ Each change has its own page with usage, validation, and benchmark results where
 - [Qwen4 HC three-column BF16 matvec](qwen4-bf16-hc-nt3.md) covers shared weight loads during MTP verification.
 - [Qwen4 BF16 HyperConnections fusion](qwen4-bf16-hc-fusion.md) covers the fusion flags and MI50 A/B results.
 - [Qwen4 Q4_K_M MoE decode](qwen4-k-moe.md) covers the fused router, the startup flag, and MI50 A/B results.
+- [Qwen4 Q4_K_M MoE FFN fusion](qwen4-k-moe-ffn.md) covers the startup flag and the gate/up and down validation.

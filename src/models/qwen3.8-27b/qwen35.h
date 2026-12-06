@@ -215,6 +215,9 @@ private:
     void hc_post(int nt);                                        // hres_ += t_ x 2 sigmoid(hinj_)
     float * q4_inj();                                            // the hinj_ half with the latest inject
     int hinj_p_ = 0;                                             // hinj_ ping-pong (fused mixer: reads one half, writes the other)
+    bool q4_k_ffn(int il, int nt, const DevMat & gate, const DevMat & up, const DevMat & down,
+                   const float * router, const float * shared_router, const float * x,
+                   int * ids, float * weights, float * shared_gate);
     bool q4_moe(int il, int nt);                                 // the fused decode MoE (qwen4_host.inc); false: not applicable
     float * q4_qkvz(int il);                                     // GDN decode qkv + z in one matvec; returns z (null: not applicable)
     const DevMat * q4_qkvz_mat(int il);                          // its checks + tune entry: the merged qkv+z matrix, or null

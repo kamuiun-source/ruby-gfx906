@@ -4,6 +4,7 @@
 //   x += mixer(rms(x) * attn_norm); x += mlp(rms(x) * post_attention_norm); logits = output(rms(x) * output_norm)
 #include "qwen35.h"
 #include "qwen4_attention_lora.h"
+#include "mv_qwen4_k_ffn.h"
 #include "gemm.h"
 #include <cstdio>
 #include <cstdlib>
@@ -1977,6 +1978,7 @@ static std::string L(int il, const char * n) { return "blk." + std::to_string(il
 #include "qwen4_output_lora.inc"
 #include "qwen4_attention_lora.inc"
 #include "qwen4_k_moe.inc"
+#include "qwen4_k_ffn.inc"
 
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : f_(f), c_(c), o_(o) {
     q4_output_lora_ = load_q4_output_lora(f, c);
@@ -2495,6 +2497,7 @@ void Qwen35::layer_moe(int il, int nt) {
     int * ids = msel_.as<int>();
     float * wts = (float *) (ids + (size_t) mnb_ * K), * sg = wts + (size_t) mnb_ * K;
     const float * shared_router = c.qwen4 ? Vv(L(il, "ffn_gate_inp_shexp.weight")) : nullptr;
+    if (q4_k_ffn(il, nt, Wg, Wu, Wd, Wr32, shared_router, x, ids, wts, sg)) return;
     const bool k_routed = try_q4_k_moe_router(mroute_arrivals_, nt, mv_cols_, c, Wg, Wu, Wd, Wr32,
         shared_router, x, q8_.p, myq_.p, mlog_.as<float>(), ids, wts, sg, st_);
     if (!k_routed && !try_q4_mxfp4_router(mroute_arrivals_, nt, mv_cols_, c, Wg, Wu, Wd, Wr32,

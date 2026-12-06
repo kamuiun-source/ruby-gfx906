@@ -27,7 +27,7 @@ static bool try_q4_k_moe_router(const DevBuf & arrivals, int nt, int mv_cols, co
           (g == GGML_TYPE_Q8_0 && d == GGML_TYPE_Q8_0))) return false;
 
     const dim3 grid((config.n_expert + 3) / 4, nt);
-    if (nt == 1) {
+    if (nt == 1 || !expert_q8) {
         k_q4_expert_router<><<<grid, 256, 0, stream>>>(router, shared_router, x,
             config.n_expert, config.n_expert_used, config.expert_weights_scale, logits,
             arrivals.as<unsigned int>(), ids, weights, shared_gate);
