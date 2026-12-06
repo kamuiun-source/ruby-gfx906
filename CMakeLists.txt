@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 project(g9 LANGUAGES C CXX HIP)
 
-# g9: a gfx906 (MI50) inference engine. Our own GPU code; llama.cpp (vendored, CPU only) provides the GGUF reader,
+# g9: a gfx906 (MI50) inference engine. Our own GPU code; vendored llama.cpp provides the GGUF reader,
 # the reference dequantisers (the correctness oracle), the tokenizer, chat templates and the sampler.
 
 set(CMAKE_CXX_STANDARD 17)
@@ -13,7 +13,7 @@ endif()
 set(CMAKE_HIP_ARCHITECTURES gfx906)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-# ---- vendored llama.cpp, CPU only ----
+# ---- vendored llama.cpp (optional HIP vision encoder) ----
 set(BUILD_SHARED_LIBS     OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TESTS     OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TOOLS     OFF CACHE BOOL "" FORCE)
@@ -21,10 +21,9 @@ set(LLAMA_BUILD_EXAMPLES  OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER    OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_APP       OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_COMMON    ON  CACHE BOOL "" FORCE)
-set(LLAMA_BUILD_MTMD      ON  CACHE BOOL "" FORCE)   # image input: the mmproj encoder (CPU)
+set(LLAMA_BUILD_MTMD      ON  CACHE BOOL "" FORCE)   # image input: the mmproj encoder
 set(LLAMA_OPENSSL         OFF CACHE BOOL "" FORCE)
 set(LLAMA_ALL_WARNINGS    OFF CACHE BOOL "" FORCE)
-set(GGML_HIP              OFF CACHE BOOL "" FORCE)
 set(GGML_CUDA             OFF CACHE BOOL "" FORCE)
 # RUBY_PORTABLE=ON (the published Docker image): the CPU parts (tokenizer, sampler, image encoder) for any x86-64
 # CPU with AVX (Sandy Bridge / Bulldozer and newer). OFF (default): tuned for the CPU that builds it.

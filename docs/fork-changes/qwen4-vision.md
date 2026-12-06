@@ -19,11 +19,31 @@ provider. The selected model needs `image` in its input capabilities.
 OpenCode v2 accepts `"capabilities": {"input": ["text", "image"]}` in
 the model's entry in `opencode.json` when an explicit override is needed.
 
-The encoder runs on the CPU. The Qwen4 image prefill uses the model's
+The encoder runs on the CPU by default. The Qwen4 image prefill uses the model's
 PLE image token for each embedding row and applies the encoder's
 M-RoPE grid in both attention and the QSA indexer. MTP also consumes
 the image rows before generating text. Repeated images can reuse the
 encoder output and matching prompt prefixes while Ruby is running.
+
+## GPU image encoder
+
+Configure the existing build directory with ggml's HIP backend, then
+rebuild the server. Run these commands in the same ROCm environment used
+to configure the build directory.
+
+```sh
+cmake -S . -B build -DGGML_HIP=ON
+cmake --build build --target g9-server
+```
+
+Add `G9_VISION_GPU=1` to the server launch with `--mmproj` to put the
+vision encoder and projector on Ruby's HIP device. With Docker, pass
+`-e G9_VISION_GPU=1`. Set it to `0` or leave it unset to run the encoder
+on the CPU with the same binary. `GGML_HIP` controls which backend is
+built, and defaults to `OFF` in a fresh build. `G9_VISION_GPU` selects
+the encoder's device at startup. Image loading and preprocessing still
+run on the CPU. Ruby logs the encoder backend and the time spent encoding
+uncached images separately from the full image preparation time.
 
 ## MI50 verification
 
@@ -50,3 +70,22 @@ OpenCode 2.4.2's session API attached a PNG to a prompt using the
 blue circle. Ruby recorded one image in the request and used MTP
 width 2 for generation. The response also included a tool-call block
 as plain text.
+
+### MI50 CPU and GPU encoder A/B
+
+Measured on 2026-12-06 with the same HIP-enabled Ruby binary and BF16
+projector in both conditions, using a 131,072-token context, F16 KV,
+and MTP width 2. Each condition started a fresh server and submitted
+the same two PNG files in the same order. Both images were uncached.
+Encoder times are from `mtmd_encode_chunk`. The VRAM peak is device-wide
+usage sampled every 10 ms during each request.
+
+| Image | CPU encode | MI50 encode | Speedup | CPU peak VRAM | MI50 peak VRAM |
+|---|---:|---:|---:|---:|---:|
+| 512 × 512 | 990.0 ms | 496.1 ms | 2.0× | 24.62 GiB | 25.70 GiB |
+| 1920 × 1080 | 20,148.6 ms | 2,326.4 ms | 8.7× | 24.68 GiB | 25.96 GiB |
+
+At 1920 × 1080, the full HTTP request took 26.20 s with CPU encoding
+and 8.31 s with MI50 encoding. The highest observed VRAM usage was
+1.28 GiB greater with MI50 encoding. Both modes identified the red
+triangle and blue circle with the same responses.

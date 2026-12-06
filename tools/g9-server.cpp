@@ -9,7 +9,7 @@
 // sharing a prefix continues from it, else the longest saved checkpoint of the slot's recurrent state (taken after
 // each prompt) is restored. --mtp D: a request running alone decodes with MTP (greedy at temperature 0, sampled MTP
 // above); one that shares the GPU with other slots decodes plainly. --mmproj F: image input (OpenAI image_url
-// content parts, data: URLs): the vision encoder runs on the CPU in the request's thread (a repeated image comes from
+// content parts, data: URLs): the vision encoder runs in the request's thread (a repeated image comes from
 // Vision's encoder cache, keyed by the file's SHA-256), the image rows go through
 // our prefill (Qwen35::prefill_embd); an image's rows take hash-derived negative ids in the slot's tokens, so a
 // later request with the same image reuses them like text.
@@ -796,11 +796,17 @@ int main(int argc, char ** argv) {
             *pp = common_chat_parser_params(*cp);
             pp->parser = cp->parser;
             if (images.empty()) toks = tx.prompt_tokens(*cp);
-            else {   // text tokens + image rows (encoded here, on the CPU, outside the engine thread)
+            else {   // text tokens + image rows (encoded here, outside the engine thread)
                 std::vector<VisionSeg> segs;
                 const auto te = clk::now();
                 int hits = 0;
-                { std::lock_guard<std::mutex> lk(vis_mu); segs = vis->segments(*cp, images, eng.n_embd()); hits = vis->cache_hits; }
+                double encode_ms = 0;
+                {
+                    std::lock_guard<std::mutex> lk(vis_mu);
+                    segs = vis->segments(*cp, images, eng.n_embd());
+                    hits = vis->cache_hits;
+                    encode_ms = vis->encode_ms;
+                }
                 const double ems = std::chrono::duration<double, std::milli>(clk::now() - te).count();
                 for (auto & s : segs) {
                     if (!s.image) { toks.insert(toks.end(), s.toks.begin(), s.toks.end()); continue; }
@@ -813,8 +819,8 @@ int main(int argc, char ** argv) {
                     im.embd = std::make_shared<const std::vector<float>>(std::move(s.embd));
                     g.imgs.push_back(im);
                 }
-                fprintf(stderr, "g9-server: %zu image%s (%d from the encoder cache) in %.0f ms (CPU encoder), %zu prompt tokens\n", images.size(),
-                        images.size() == 1 ? "" : "s", hits, ems, toks.size());
+                fprintf(stderr, "g9-server: %zu image%s (%d from the encoder cache) in %.0f ms (%s encoder), %zu prompt tokens, encode %.1f ms\n",
+                        images.size(), images.size() == 1 ? "" : "s", hits, ems, vis->encoder_backend(), toks.size(), encode_ms);
             }
             stream = body.value("stream", false);
             g.sp.temp = body.value("temperature", 0.6f);

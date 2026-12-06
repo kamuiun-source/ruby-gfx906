@@ -1,4 +1,4 @@
-// Image input. The vision encoder + projector (the mmproj GGUF) runs in vendored llama.cpp mtmd on the CPU; the
+// Image input. The vision encoder + projector (the mmproj GGUF) runs in vendored llama.cpp mtmd; the
 // language model side is ours (Qwen35::prefill_embd). A prompt becomes segments: text tokens, or one image's
 // embedding rows (n_embd floats each) on an nx x ny grid (M-RoPE positions, as llama.cpp mtmd).
 #pragma once
@@ -37,11 +37,13 @@ public:
     // the same prompt as llama.cpp mtmd chunks (not encoded); the caller frees them (mtmd_input_chunks_free)
     mtmd_input_chunks * chunks(const common_chat_params & p, const std::vector<std::string> & images);
     mtmd_context * ctx() const { return ctx_; }
+    const char * encoder_backend() const { return encoder_backend_; }
     double encode_ms = 0;          // the last segments() call's encoder time
     int cache_hits = 0;            // the last segments() call's images taken from the encoder cache
     size_t cache_max = (size_t) 512 << 20;   // encoder cache: bytes of image rows kept (LRU by image id); 0: off
 private:
     mtmd_context * ctx_ = nullptr;
+    const char * encoder_backend_ = "CPU";
     std::list<std::pair<std::string, std::vector<float>>> cache_;   // image id -> its rows, most recent first
     size_t cache_bytes_ = 0;
 };
