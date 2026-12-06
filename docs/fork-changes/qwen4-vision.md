@@ -45,6 +45,18 @@ the encoder's device at startup. Image loading and preprocessing still
 run on the CPU. Ruby logs the encoder backend and the time spent encoding
 uncached images separately from the full image preparation time.
 
+### gfx906 head-dimension-72 Flash Attention
+
+With the HIP image encoder enabled, set `G9_VISION_FA72=1` before
+starting Ruby to use the gfx906 specialization of the 72-dimensional
+tile kernel. Set it to `0` or leave it unset to use the original path.
+In Docker, pass `-e G9_VISION_FA72=1`. The tuned path applies to unmasked,
+single-image attention with equal query and key lengths of at least
+4,096 patches, head dimension 72, FP32 queries, and FP16 keys and
+values. It removes mask and attention-sink handling from the compiled
+kernel, and preserves the reference tile geometry and key splits. The
+first tuned launch is logged as `G9_VISION_FA72`.
+
 ## MI50 verification
 
 On one MI50 32 GiB, tested the Qwen4 MXFP4 trunk and split PLE at a
@@ -89,3 +101,24 @@ At 1920 × 1080, the full HTTP request took 26.20 s with CPU encoding
 and 8.31 s with MI50 encoding. The highest observed VRAM usage was
 1.28 GiB greater with MI50 encoding. Both modes identified the red
 triangle and blue circle with the same responses.
+
+### MI50 head-dimension-72 Flash Attention A/B
+
+Measured on 2026-12-06 with the same MI50, HIP binary, FP16 `--mmproj`,
+and 1920 × 1080 blue-circle PNG. Both settings used a 131,072-token
+context, F16 KV, and MTP width 2. Each trial used a fresh server, with
+a separate 512 × 512 image for warm-up. The 1920 × 1080 image was
+uncached. The trial order was off, on, on, off.
+
+| Metric | `G9_VISION_FA72=0` | `G9_VISION_FA72=1` | Change |
+|---|---:|---:|---:|
+| Image encoder, server mean | 1,983.7 ms | 1,923.2 ms | −3.05% |
+| Language-model prefill, server mean | 5,942.7 ms | 5,951.4 ms | +0.15% |
+| Full HTTP request, mean | 7,998.6 ms | 7,921.6 ms | −0.96% |
+| Isolated Attention at 8,160 patches and 16 heads, median of 7 | 50.994 ms | 48.779 ms | −4.34% |
+
+The isolated Attention benchmark used synthetic tensors with the same
+shape. Its 9,400,320 FP32 outputs matched bit for bit. On the real
+image, all 4,177,920 image embedding values and all 248,320 logits
+from the first generation step also matched bit for bit. All four
+server trials returned `blue circle`.

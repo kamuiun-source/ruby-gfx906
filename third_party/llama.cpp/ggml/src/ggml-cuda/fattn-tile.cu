@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "fattn-tile.cuh"
+#include "fattn-tile-gfx906-vision72.inc"
 
 void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
@@ -15,6 +16,7 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
         } break;
         case  72: {
             GGML_ASSERT(V->ne[0] == K->ne[0]);
+            if (ggml_cuda_try_fattn_vision72_gfx906(ctx, dst)) break;
             ggml_cuda_flash_attn_ext_tile_case< 72,  72>(ctx, dst);
         } break;
         case  80: {
