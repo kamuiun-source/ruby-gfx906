@@ -28,7 +28,7 @@
 // indexer queries: per (head, token) rms(q_proj . x) q_norm, then the rotation of k_idx_pool at the token's position
 // (text: all four M-RoPE components equal). Grid (heads, tokens), block DI (= 128).
 __global__ void __launch_bounds__(128) k_idx_q(const float * __restrict__ qr, const float * __restrict__ qn, float * __restrict__ qo,
-                                               int nh, float eps, RopeP rp, int p0) {
+                                               int nh, float eps, RopeP rp, int p0, const int * img_pos) {
     constexpr int DI = 128;
     __shared__ float sh[DI + 8];
     const int h = blockIdx.x, tk = blockIdx.y, t = threadIdx.x;
@@ -44,9 +44,10 @@ __global__ void __launch_bounds__(128) k_idx_q(const float * __restrict__ qr, co
     sh[t] = xn;
     __syncthreads();
     float r = xn;
-    const int half = rp.n_dims / 2, p = p0 + tk;
+    const int half = rp.n_dims / 2;
     if (t < rp.n_dims) {
         const int i = t < half ? t : t - half;
+        const int p = q4_index_position(img_pos ? img_pos + 4 * tk : nullptr, p0 + tk, i, rp);
         const float theta = p * powf(rp.theta_scale, (float) i);
         const float cs = cosf(theta), sn = sinf(theta);
         const float x0 = sh[i], x1 = sh[i + half];
@@ -603,7 +604,7 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase) {
     }
     const int nq = nt - s0, NHI = c.idx_heads, DI = c.idx_dim;
     mv(L(il, "indexer.q_proj.weight"), xn_.as<float>() + (size_t) s0 * E, E, qir_.as<float>(), nq);   // BF16: mv_f32
-    k_idx_q<<<dim3(NHI, nq), DI, 0, st_>>>(qir_.as<float>(), Vv(L(il, "indexer.q_norm.weight")), qiq_.as<float>(), NHI, c.eps, rp, pos4[0] + s0);
+    k_idx_q<<<dim3(NHI, nq), DI, 0, st_>>>(qir_.as<float>(), Vv(L(il, "indexer.q_norm.weight")), qiq_.as<float>(), NHI, c.eps, rp, pos4[0] + s0, img_pos_ ? img_pos_ + 4 * s0 : nullptr);
     const int QG = qsa_group();
     const float scale = 1.0f / sqrtf((float) DI);
     for (int g0 = 0; g0 < nq; g0 += QG) {

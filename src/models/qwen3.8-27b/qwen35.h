@@ -73,6 +73,8 @@ public:
     int h_width() const { return c_.qwen4 ? c_.hcw() : c_.n_embd; }   // floats an MTP h row (qwen4exp: the hc-wide residual)
     bool has_mtp() const { return mtp_on_; }
     std::vector<StateRegion> state_regions();       // recurrent state + the pending MTP h (CheckpointStore)
+    void prepare_checkpoint();
+    void restore_checkpoint_prefix(const int32_t * tokens, int n);
     void set_n_past(int n) { n_past_ = n; last_n_ = 0; if (kvh_) kvh_rewind(n); }   // host KV: rows past n come from the ring again
     void bench_depth(int n);                        // bench only: n zero KV rows before the prompt (attention cost of depth n)   // after restoring a checkpoint taken at n tokens
     // the MTP head on n (1..NMAX) pairs (h rows on the device, n_embd apart; tokens) at MTP positions pos0 ..
@@ -213,6 +215,9 @@ private:
     int ple_n_ = 0;
     void ple_apply(int nt);                                      // pemb_ -> hres_ (gate, dilated causal conv)
     void ple_commit(const int32_t * toks, int a);                // conv history + token history after a committed tokens
+    const float * q4_prefill_image(const float * embd, int nx, int ny, bool mtp_pairs);
+    void q4_record_pool_positions(int pbase, int nt);
+    DevBuf q4_pool_pos_;   // position of each QSA pool’s first KV row; allocated on first image
     void qsa_index(int il, int nt, int pbase);                   // indexer cache: raw + pooled keys (phase 2 groundwork)
     std::unique_ptr<GGUFFile> pf_;                               // the file holding per_layer_token_embd (null: the model file)
     const TensorInfo * pemb_t_ = nullptr;

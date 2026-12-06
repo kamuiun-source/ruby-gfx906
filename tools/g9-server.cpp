@@ -318,6 +318,7 @@ private:
             const size_t rr = S.ck->restore_longest(pre, st);
             if (rr == 0) m.reset();
             m.set_n_past((int) rr);
+            m.restore_checkpoint_prefix(T.data(), (int) rr);
             int po = 0;   // RoPE position offset of T[0 .. rr): each image before rr advances max(nx, ny), not nx * ny
             for (auto & im : j.r.imgs) if (im.at + im.nx * im.ny <= (int) rr) po += std::max(im.nx, im.ny) - im.nx * im.ny;
             m.set_pos_off(po);
@@ -350,11 +351,16 @@ private:
                 if (b < a || z > e) throw std::runtime_error("internal: a prefill range cuts an image");
                 if (a < b) feed_text(a, b);
                 m.prefill_embd(im.embd->data(), im.nx, im.ny, mtp_d_ > 0);
+                nl = 1;
                 a = z;
             }
             if (a < e) feed_text(a, e);
         };
-        if ((int) L < N - 1) { feed((int) L, N - 1); S.ck->save(std::vector<int32_t>(T.begin(), T.end() - 1), st); }
+        if ((int) L < N - 1) {
+            feed((int) L, N - 1);
+            m.prepare_checkpoint();
+            S.ck->save(std::vector<int32_t>(T.begin(), T.end() - 1), st);
+        }
         feed(N - 1, N);
         S.cur = T;
         S.mtp_n = mtp_d_ > 0 ? T.size() : 0;

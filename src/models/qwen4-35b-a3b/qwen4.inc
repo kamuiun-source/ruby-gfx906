@@ -165,10 +165,10 @@ __global__ void k_idx_raw(const float * __restrict__ kr, __half * __restrict__ i
 }
 
 // pooled keys of blocks j0 .. j0 + gridDim.x - 1 (each complete: rows j P .. j P + P - 1 written). Block DI (= 128) threads.
-// pos: the KV row's RoPE position minus the row (pos_off; image rows: TODO, open question 5). The mean is a sum in
+// The position is the first row in the pool, from the image position table when present. The mean is a sum in
 // member order, then / P (ggml_mean / pool_1d avg: to check against upstream's op, open question 6).
 __global__ void __launch_bounds__(128) k_idx_pool(const __half * __restrict__ ik, const float * __restrict__ kn, __half * __restrict__ ip,
-                                                  int j0, int P, int DI, float eps, RopeP rp, int pos_off, int R) {
+                                                  int j0, int P, int DI, float eps, RopeP rp, int pos_off, int R, const int * pool_pos) {
     __shared__ float sh[128 + 8];
     const int j = j0 + blockIdx.x, t = threadIdx.x;
     float m = 0.0f;
@@ -188,7 +188,8 @@ __global__ void __launch_bounds__(128) k_idx_pool(const __half * __restrict__ ik
     const int half = rp.n_dims / 2, p0 = j * P + pos_off;   // text: all four M-RoPE components equal
     if (t < rp.n_dims) {   // k_attn_prep's rotation (only the first n_dims of the head rotate)
         const int i = t < half ? t : t - half;
-        const float theta = p0 * powf(rp.theta_scale, (float) i);
+        const int p = q4_index_position(pool_pos ? pool_pos + 4 * j : nullptr, p0, i, rp);
+        const float theta = p * powf(rp.theta_scale, (float) i);
         const float cs = cosf(theta), sn = sinf(theta);
         const float x0 = sh[i], x1 = sh[i + half];
         r = t < half ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;

@@ -1964,6 +1964,7 @@ __global__ void k_moe_out(const float * __restrict__ dn, int K, int n, const flo
     out[(int64_t) t * n + i] = a + sh[(int64_t) t * n + i] * sg[t];
 }
 
+#include "qwen4_vision_rope.inc"
 #include "qwen4.inc"
 #include "qwen4_mxfp4_router.inc"
 
@@ -2801,7 +2802,7 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
 const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_pairs) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, n = nx * ny;
-    if (c.qwen4) throw std::runtime_error("qwen4: images not drafted (PLE image token, mmproj)");
+    if (c.qwen4) return q4_prefill_image(embd, nx, ny, mtp_pairs);
     if (n < 1) throw std::runtime_error("qwen35: image of no rows");
     if (n_past_ + n > o_.n_ctx) throw std::runtime_error("qwen35: context full");
     const int p = n_past_ + pos_off_;
@@ -3020,7 +3021,7 @@ std::vector<StateRegion> Qwen35::state_regions() {
     for (int il = 0; il < c_.n_layer; ++il)
         if (c_.is_recr[il]) { r.push_back({ssm_[il].p, ssm_[il].n}); r.push_back({conv_[il].p, conv_[il].n}); }
     r.push_back({hpend_.p, hpend_.n});
-    if (pconv_.p) r.push_back({pconv_.p, pconv_.n});   // qwen4 TODO: pcp_ / ptok_ are host state (CheckpointStore keeps device regions only)
+    if (pconv_.p) r.push_back({pconv_.p, pconv_.n});   // prepare_checkpoint() canonicalizes the active half
     return r;
 }
 
@@ -3140,5 +3141,7 @@ void Qwen35::logits_to_host(float * out) const {
 
 #include "qwen4_host.inc"
 #include "qwen4_qsa.inc"
+#include "qwen4_vision.inc"
+#include "qwen4_ple_checkpoint.inc"
 
 } // namespace g9

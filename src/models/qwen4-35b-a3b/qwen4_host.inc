@@ -221,7 +221,7 @@ void Qwen35::ple_commit(const int32_t * toks, int a) {
     pcp_ ^= 1;
     for (int i = 0; i < a; ++i) {
         ptok_.erase(ptok_.begin());
-        ptok_.push_back(toks && toks[i] >= 0 ? toks[i] : c.ple_img);   // image rows: open question 5
+        ptok_.push_back(toks && toks[i] >= 0 ? toks[i] : c.ple_img);
     }
 }
 
@@ -236,7 +236,7 @@ void Qwen35::qsa_index(int il, int nt, int pbase) {
     if (j1 > j0) {
         RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
         k_idx_pool<<<j1 - j0, 128, 0, st_>>>(ik_[il].as<__half>(), Vv(L(il, "indexer.k_norm.weight")), ip_[il].as<__half>(), j0, P, DI,
-                                             c.eps, rp, pos_off_, qsa_W_);
+                                             c.eps, rp, pos_off_, qsa_W_, q4_pool_pos_.as<int>());
     }
     // the selection itself: q4_attn (qwen4_qsa.inc)
 }
@@ -247,6 +247,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
     const int lim = c.idx_pool > 0 ? c.idx_topk + c.idx_pool - 1 : o_.n_ctx;   // dense == upstream's selection up to here
     if (pbase + nt > lim && !qsa_dense_ && !qsa_on_)
         throw std::runtime_error("qwen4: past " + std::to_string(lim) + " tokens QSA selects blocks (phase 2, not drafted; G9_QSA_DENSE=1 runs dense)");
+    q4_record_pool_positions(pbase, nt);
     // each block's combine (R += out 2 sigmoid(inject)) runs inside the next mixer's norm (hc_pre bo); PLE needs it first
     const float * pend = nullptr;
     for (int il = 0; il < c.n_layer; ++il) {
@@ -374,6 +375,7 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
         mv(nx + "eh_proj.weight", cat_.as<float>() + (size_t) r * 2 * E, 2 * E, hres_.as<float>() + (size_t) r * E, std::min(mnb_, NC - r));
     int pos4[4] = {pos0 + pos_off_, pos0 + pos_off_, pos0 + pos_off_, pos0 + pos_off_};
     hc_pre(L(il, "hc_attn_"), hres_.as<float>(), n, true);
+    q4_record_pool_positions(pos0, n);
     if (idx_on_) qsa_index(il, n, pos0);
     layer_attn(il, pos4, n, pos0);
     hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), n, true, t_.as<float>());
