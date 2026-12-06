@@ -1976,6 +1976,7 @@ static std::string L(int il, const char * n) { return "blk." + std::to_string(il
 #include "qwen4_lora_kernels.inc"
 #include "qwen4_output_lora.inc"
 #include "qwen4_attention_lora.inc"
+#include "qwen4_k_moe.inc"
 
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : f_(f), c_(c), o_(o) {
     q4_output_lora_ = load_q4_output_lora(f, c);
@@ -2130,7 +2131,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
         mnb_ = (int) NB;
         mrows_max_ = (int) (NB * K + (size_t) 7 * c.n_expert);   // a prefill chunk: each expert's rows padded to 8
         mlog_.alloc(NB * c.n_expert * 4);
-        init_q4_mxfp4_router(c, NB, mroute_arrivals_, st_);
+        init_q4_moe_router(c, NB, mroute_arrivals_, st_);
         msel_.alloc((2 * NB * K + NB) * 4 + 64);
         myq_.alloc(q8_bytes((int64_t) mrows_max_ * E) + 64);
         if (c.gate_up_merged) mg_.alloc((size_t) mrows_max_ * 2 * FX * 4);   // gate_up rows of 2 F
@@ -2494,7 +2495,9 @@ void Qwen35::layer_moe(int il, int nt) {
     int * ids = msel_.as<int>();
     float * wts = (float *) (ids + (size_t) mnb_ * K), * sg = wts + (size_t) mnb_ * K;
     const float * shared_router = c.qwen4 ? Vv(L(il, "ffn_gate_inp_shexp.weight")) : nullptr;
-    if (!try_q4_mxfp4_router(mroute_arrivals_, nt, mv_cols_, c, Wg, Wu, Wd, Wr32,
+    const bool k_routed = try_q4_k_moe_router(mroute_arrivals_, nt, mv_cols_, c, Wg, Wu, Wd, Wr32,
+        shared_router, x, q8_.p, myq_.p, mlog_.as<float>(), ids, wts, sg, st_);
+    if (!k_routed && !try_q4_mxfp4_router(mroute_arrivals_, nt, mv_cols_, c, Wg, Wu, Wd, Wr32,
             shared_router, x, mlog_.as<float>(), ids, wts, sg, st_)) {
         // 1. router logits in fp32 (the file's fp32 / bf16 weights; an fp16 GEMM could reorder near ties), softmax top K
         static const bool rgemm = !getenv("G9_ROUTER_GEMM") || atoi(getenv("G9_ROUTER_GEMM")) != 0;   // prefill: tiled GEMM router (0: the matvec, A/B)
@@ -2522,7 +2525,10 @@ void Qwen35::layer_moe(int il, int nt) {
         // 2a. row z = t K + k: x's q8_1 row of token t (one token: q8_ itself), expert ids[z]
         const void * y = q8_.p;
         int64_t yz = 0;
-        if (nt > 1) { k_moe_rows<<<nz, 256, 0, st_>>>((const uint32_t *) q8_.p, nullptr, K, nwe, (uint32_t *) myq_.p); y = myq_.p; yz = E / QK8; }
+        if (nt > 1) {
+            if (!k_routed) k_moe_rows<<<nz, 256, 0, st_>>>((const uint32_t *) q8_.p, nullptr, K, nwe, (uint32_t *) myq_.p);
+            y = myq_.p; yz = E / QK8;
+        }
         if (mrg || !mv_q8_ids2(Wg, Wu, ids, nz, y, yz, gp, up, GS, st_)) {   // gate + up: one launch when they match
             if (!mv_q8_ids(Wg, ids, nz, y, yz, gp, GS, st_)) throw nogk(Wg);
             if (!mrg && !mv_q8_ids(Wu, ids, nz, y, yz, up, GS, st_)) throw nogk(Wu);

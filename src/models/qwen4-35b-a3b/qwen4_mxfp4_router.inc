@@ -1,9 +1,11 @@
-// Decode and short MTP batches for Qwen4's MXFP4 experts. The router is
-// FP32 and keeps the unfused router and shared gate's accumulation orders.
-__global__ void __launch_bounds__(256) k_q4_mxfp4_router(const float * __restrict__ router,
+// Decode and short MTP batches for Qwen4. The router is FP32 and keeps
+// the unfused router and shared gate's accumulation orders.
+template<bool CopyRows = false>
+__global__ void __launch_bounds__(256) k_q4_expert_router(const float * __restrict__ router,
         const float * __restrict__ shared_router, const float * __restrict__ x, int experts, int picks,
         float scale, float * __restrict__ logits, unsigned int * __restrict__ arrivals,
-        int * __restrict__ ids, float * __restrict__ weights, float * __restrict__ shared_gate) {
+        int * __restrict__ ids, float * __restrict__ weights, float * __restrict__ shared_gate,
+        const uint32_t * __restrict__ input = nullptr, uint32_t * __restrict__ expert_input = nullptr) {
     const int token = blockIdx.y;
     const int thread = threadIdx.x;
     const int expert = blockIdx.x * 4 + thread / 64;
@@ -19,6 +21,17 @@ __global__ void __launch_bounds__(256) k_q4_mxfp4_router(const float * __restric
 #pragma unroll
         for (int offset = 32; offset > 0; offset >>= 1) dot += __shfl_xor(dot, offset, 64);
         if (lane == 0) logits[expert] = dot;
+    }
+
+    if constexpr (CopyRows) {
+        // One of the first picks workgroups per token copies each expert row.
+        // The next kernel consumes the rows after the entire grid completes.
+        if (blockIdx.x < picks) {
+            constexpr int words = Q4_E / QK8 * sizeof(block_q8_1) / sizeof(uint32_t);
+            const uint32_t * src = input + int64_t(token) * words;
+            uint32_t * dst = expert_input + (int64_t(token) * picks + blockIdx.x) * words;
+            for (int i = thread; i < words; i += 256) dst[i] = src[i];
+        }
     }
 
     // Each workgroup publishes its logits before incrementing this token's
@@ -83,12 +96,16 @@ __global__ void __launch_bounds__(256) k_q4_mxfp4_router(const float * __restric
     if (thread == 0) __hip_atomic_store(arrivals + token, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 }
 
-static void init_q4_mxfp4_router(const QwenConfig & config, size_t rows, DevBuf & arrivals, hipStream_t stream) {
+static bool q4_mxfp4_router_enabled() {
     static const bool enabled = [] {
         const char * value = getenv("G9_MXFP4_ROUTER_FUSE");
         return value && strcmp(value, "1") == 0;
     }();
-    if (!enabled || !config.qwen4 || config.n_embd != Q4_E || config.n_expert < 1 ||
+    return enabled;
+}
+
+static void init_q4_router_arrivals(const QwenConfig & config, size_t rows, DevBuf & arrivals, hipStream_t stream) {
+    if (!config.qwen4 || config.n_embd != Q4_E || config.n_expert < 1 ||
         config.n_expert > 256 || config.n_expert_used < 1 ||
         config.n_expert_used > std::min(config.n_expert, 32)) return;
     arrivals.alloc(std::min<size_t>(rows, 64) * sizeof(unsigned int));
@@ -99,10 +116,11 @@ static bool try_q4_mxfp4_router(const DevBuf & arrivals, int nt, int mv_cols, co
         const DevMat & gate, const DevMat & up, const DevMat & down, const float * router,
         const float * shared_router, const float * x, float * logits, int * ids, float * weights,
         float * shared_gate, hipStream_t stream) {
-    if (!arrivals.p || !router || nt < 1 || nt > mv_cols || size_t(nt) > arrivals.n / sizeof(unsigned int) ||
+    if (!q4_mxfp4_router_enabled() || !arrivals.p || !router ||
+        nt < 1 || nt > mv_cols || size_t(nt) > arrivals.n / sizeof(unsigned int) ||
         gate.L.type != GGML_TYPE_MXFP4 || up.L.type != GGML_TYPE_MXFP4 || down.L.type != GGML_TYPE_MXFP4) return false;
     const dim3 grid((config.n_expert + 3) / 4, nt);
-    k_q4_mxfp4_router<<<grid, 256, 0, stream>>>(router, shared_router, x, config.n_expert, config.n_expert_used,
+    k_q4_expert_router<><<<grid, 256, 0, stream>>>(router, shared_router, x, config.n_expert, config.n_expert_used,
         config.expert_weights_scale, logits, arrivals.as<unsigned int>(), ids, weights, shared_gate);
 
     static const bool logged = [] {
