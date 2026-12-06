@@ -2372,8 +2372,9 @@ static bool attn2_on() {
 void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, hd = c.head_dim;
-    mvm({{L(il, "attn_q.weight"), qg_.as<float>()}, {L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}},
-        xn_.as<float>(), E, nt);
+    if (!q4_try_qkv_lora(il, xn_.as<float>(), qg_.as<float>(), kk_.as<float>(), vv_.as<float>(), nt))
+        mvm({{L(il, "attn_q.weight"), qg_.as<float>()}, {L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}},
+            xn_.as<float>(), E, nt);
     if (pbase + nt > o_.n_ctx) throw std::runtime_error("qwen35: context full");
     if (c.qwen4 && q4_attn(il, pos4, nt, pbase)) return;   // QSA past the dense-exact range (qwen4_qsa.inc)
     uint8_t * kc = (uint8_t *) kv_k_[il].p + (size_t) pbase * c.n_head_kv * kv_rb_;

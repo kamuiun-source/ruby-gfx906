@@ -46,3 +46,9 @@ __global__ void k_q4_lora_add(const T * b, const float * projected, float * logi
     q4_lora_add_column(b, projected + row * rank, logits + size_t(row) * output_stride,
                        stride, token, rank, scale);
 }
+
+struct Q4LoraOutput {
+    const float * b;
+    float * out;
+    int width, stride;
+};

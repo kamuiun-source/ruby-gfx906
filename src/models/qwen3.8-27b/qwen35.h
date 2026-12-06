@@ -193,6 +193,7 @@ private:
     std::unique_ptr<Qwen4AttentionLora> q4_attention_lora_;
     void q4_load_attention_lora();
     void q4_add_attention_lora(const std::string & name, const float * x, float * out, int rows, int stride);
+    bool q4_try_qkv_lora(int layer, const float * x, float * q, float * k, float * v, int rows);
     bool q4_try_qkvz_lora(int layer, const float * x, float * qkv, float * z, int rows,
                          int qkv_stride, int z_stride, bool project_base);
     void q4_add_qkvz_attention_lora(int layer, const float * x, float * out, int rows, int stride);

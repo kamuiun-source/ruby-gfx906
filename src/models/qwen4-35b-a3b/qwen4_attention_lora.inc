@@ -56,6 +56,7 @@ void Qwen35::q4_add_attention_lora(const std::string & name, const float * x, fl
 }
 
 #include "qwen4_qkvz_lora_fusion.inc"
+#include "qwen4_qkv_lora_fusion.inc"
 
 void Qwen35::q4_add_qkvz_attention_lora(int layer, const float * x, float * out, int rows, int stride) {
     if (!q4_attention_lora_) return;

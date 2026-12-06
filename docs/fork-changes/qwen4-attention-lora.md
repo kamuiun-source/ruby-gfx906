@@ -92,3 +92,47 @@ The trial order was off/on/on/off followed by on/off/off/on. Mean
 decode throughput improved by 3.6% and median throughput by
 2.3%. All eight runs returned the same text and used
 48 MTP cycles with an 85.4% draft acceptance rate.
+
+## Batched Attention Q/K/V adapters
+
+Set `G9_ATTENTION_LORA_QKV_FUSE=1` at startup. For Docker, pass
+`-e G9_ATTENTION_LORA_QKV_FUSE=1` before the image name. The flag defaults
+to off. Use `0` or omit it for the baseline. It requires the attention
+adapter loaded by `G9_ATTENTION_LORA` and can be used independently of
+the DeltaNet QKV/Z flag.
+
+For short Attention batches, the Q, K, and V LoRAs share one low-rank
+projection launch and one output-addition launch. Each adapter retains
+its own intermediate and the reference reduction and FMA order.
+Layers missing any of the three adapters and wide prefill batches use
+the existing path.
+
+### MI50 Attention Q/K/V batching A/B
+
+Both arms used the same 512 prompt token IDs and generated 128 tokens
+with MTP width 2, F16 KV, and a 131,072-token context. Both LoRAs,
+DeltaNet QKV/Z batching, MoE router and FFN fusion, and both BF16
+HyperConnections optimizations remained enabled.
+
+All 248,320 logits matched bit for bit across eight rows covering
+prefill, direct decode, draft, and three-token verification. The
+ROCm trace counted 60 to 20 Attention Q/K/V adapter launches per
+verification and 200 to 160 total HanaLLM launches. Their summed GPU
+time went from 1.91 to 1.63 ms in the captured verification.
+
+The first four runs per arm, each loading the model afresh, averaged
+118.08 tok/s off and 122.33 tok/s on. Throughput varied across these
+runs, so the second A/B measured repeated prompts after warm-up
+within each model session.
+
+The warm runs alternated off/on/on/off across model sessions. Each
+session ran two warm-ups and three measured repeats. All generated
+text and MTP statistics matched across sessions, with 48 MTP cycles
+and 85.4% draft acceptance per repeat.
+
+| Attention Q/K/V batching | Warm decode samples (tok/s) | Mean (tok/s) | Mean verify body (ms/cycle) |
+| --- | --- | ---: | ---: |
+| Off | 124.7, 124.7, 124.7, 125.0, 125.0, 125.0 | 124.85 | 18.22 |
+| On | 126.7, 126.7, 126.8, 126.6, 126.7, 126.7 | 126.70 | 17.92 |
+
+After warm-up, mean decode throughput improved by 1.5%.

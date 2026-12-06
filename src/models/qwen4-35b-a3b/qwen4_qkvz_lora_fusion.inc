@@ -10,12 +10,6 @@ __global__ void k_q4_lora_qkvz_project(const float * qkv, const float * z, const
     q4_lora_project_component(a, hidden + size_t(row) * width, p, width, partial);
 }
 
-struct Q4LoraOutput {
-    const float * b;
-    float * out;
-    int width, stride;
-};
-
 __global__ void k_q4_lora_qkvz_add(Q4LoraOutput qkv, Q4LoraOutput z, const float * projected,
         int qkv_blocks, int rows, int rank, float scale) {
     const bool is_z = blockIdx.x >= unsigned(qkv_blocks);
