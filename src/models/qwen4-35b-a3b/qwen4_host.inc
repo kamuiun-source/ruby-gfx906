@@ -17,6 +17,8 @@ float * Qwen35::q4_inj() { return hinj_.as<float>() + (size_t) hinj_p_ * (hinj_.
 static bool q4_hc_fuse() { static const bool on = !getenv("G9_HC_FUSE") || atoi(getenv("G9_HC_FUSE")) != 0; return on; }
 static int q4_hc_dm() { static const int m = getenv("G9_HC_DM") ? std::max(1, std::min(4, atoi(getenv("G9_HC_DM")))) : 3; return m; }
 
+#include "qwen4_hc_bf16.inc"
+
 void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, HW = c.hcw(), RK = c.hc_rank;
@@ -24,6 +26,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
     const DevMat & Wd = M(dn), & Wu = M(p + "up.weight");
     const int NL = (int) Wd.L.N;   // rank (+ hc inject rows)
     static const bool slow = getenv("G9_HC_SLOW") != nullptr;   // A/B: the 8-launch mixer
+    if (!slow && q4_hc_fuse() && q4_hc_bf16(p, Wd, Wu, R, nt, inject, bo)) return;
     if (!slow && q4_hc_fuse() && nt <= mv_cols_ && E == Q4_E && c.hc == Q4_HC && RK == Q4_RK && NL == RK + (inject ? c.hc : 0) &&
         Wd.L.type == GGML_TYPE_Q8_0 && Wu.L.type == GGML_TYPE_Q8_0 && !Wd.L.row && !Wu.L.row && Wd.L.K == HW && Wd.L.nsb_full == HW / 64 &&
         Wd.L.rem == 0 && Wu.L.K == RK && Wu.L.N == HW && Wu.L.nsb_full == RK / 64 && Wu.L.rem == 0) {

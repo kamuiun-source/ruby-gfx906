@@ -196,6 +196,7 @@ private:
     // mixer p ("blk.N.hc_attn_", "output_hc_", ..) on R -> xn_ (+ q8_), hinj_; bo (not null): first R += bo x 2 sigmoid(hinj_)
     // (the previous block's combine, fused into the mixer's norm on the decode path)
     void hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo = nullptr);
+    bool q4_hc_bf16(const std::string & p, const DevMat & Wd, const DevMat & Wu, float * R, int nt, bool inject, const float * bo);
     float * q4_stage(int which, int n);   // pinned host rows (which 0: embedding, 1: PLE) for n <= pin_cap_ tokens, else null
     float * pin_ = nullptr;               // 2 pin_cap_ E floats; the last upload from it is pin_ev_ (waited before a refill)
     hipEvent_t pin_ev_ = nullptr;
