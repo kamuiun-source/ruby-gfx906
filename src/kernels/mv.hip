@@ -544,7 +544,10 @@ void mv_q8(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out,
     }
 }
 
+#include "mv_bf16_hc_nt3.inc"
+
 void mv_f32(const DevMat & W, int64_t m, const float * x, int64_t xs, float * out, int64_t os, int nt, hipStream_t s) {
+    if (mv_bf16_hc_nt3(W, m, x, xs, out, os, nt, s)) return;
     while (nt > 0) {
         const int c = nt >= 4 ? 4 : nt >= 2 ? 2 : 1;
         if (c == 4) dispatch_f<4>(W, m, x, xs, out, os, s);

@@ -21,6 +21,7 @@ using namespace g9;
 #include "g9-mvtest-mxfp4.inc"
 #include "g9-mvtest-mxfp4-gate-up.inc"
 #include "g9-mvtest-mxfp4-down.inc"
+#include "g9-mvtest-bf16-hc-nt3.inc"
 
 static float h2f(uint16_t h) { return ggml_fp16_to_fp32(h); }
 
@@ -29,6 +30,7 @@ int main(int argc, char ** argv) {
     if (argc == 3 && !strcmp(argv[2], "--mxfp4-mmq")) return run_mxfp4_mmq_test(argv[1]);
     if (argc == 3 && !strcmp(argv[2], "--mxfp4-gate-up")) return run_mxfp4_gate_up_test(argv[1]);
     if (argc == 3 && !strcmp(argv[2], "--mxfp4-down")) return run_mxfp4_down_test(argv[1]);
+    if (argc == 3 && !strcmp(argv[2], "--bf16-hc-nt3")) return run_bf16_hc_nt3_test(argv[1]);
     bool all = false; int NT = 1; std::string match;
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--all")) all = true;
