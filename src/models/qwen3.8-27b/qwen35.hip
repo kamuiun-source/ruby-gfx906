@@ -1965,6 +1965,7 @@ __global__ void k_moe_out(const float * __restrict__ dn, int K, int n, const flo
 }
 
 #include "qwen4.inc"
+#include "qwen4_mxfp4_router.inc"
 
 // ---------------------------------------------------------------- host
 
@@ -2120,6 +2121,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
         mnb_ = (int) NB;
         mrows_max_ = (int) (NB * K + (size_t) 7 * c.n_expert);   // a prefill chunk: each expert's rows padded to 8
         mlog_.alloc(NB * c.n_expert * 4);
+        init_q4_mxfp4_router(c, NB, mroute_arrivals_, st_);
         msel_.alloc((2 * NB * K + NB) * 4 + 64);
         myq_.alloc(q8_bytes((int64_t) mrows_max_ * E) + 64);
         if (c.gate_up_merged) mg_.alloc((size_t) mrows_max_ * 2 * FX * 4);   // gate_up rows of 2 F
@@ -2475,24 +2477,28 @@ void Qwen35::layer_moe(int il, int nt) {
     float * gp = mg_.as<float>(), * up = mrg ? gp + F : mu_.as<float>();
     const float * x = xn_.as<float>();
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
-    // 1. router logits in fp32 (the file's fp32 / bf16 weights; an fp16 GEMM could reorder near ties), softmax top K
-    static const bool rgemm = !getenv("G9_ROUTER_GEMM") || atoi(getenv("G9_ROUTER_GEMM")) != 0;   // prefill: tiled GEMM router (0: the matvec, A/B)
-    if (Wr32 && rgemm && nt > mv_cols_ && E % 32 == 0)
-    {   // G9_ROUTER_T=64: 64 x 64 tiles; default 32 x 32 (same sums, 4x the blocks: 256 experts x 512 tokens was 32 blocks)
-        static const int rt = getenv("G9_ROUTER_T") ? atoi(getenv("G9_ROUTER_T")) : 32;   // G9_ROUTER_PF=0: no tile prefetch
-        static const bool rpf = !getenv("G9_ROUTER_PF") || atoi(getenv("G9_ROUTER_PF")) != 0;
-        const dim3 g64((NE + 63) / 64, (nt + 63) / 64), g32((NE + 31) / 32, (nt + 31) / 32);
-        float * lg = mlog_.as<float>();
-        if (rt == 64) { if (rpf) k_router_gemm<64, 64, true><<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg); else k_router_gemm<64, 64, false><<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg); }
-        else if (rpf) k_router_gemm<32, 32, true><<<g32, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg);
-        else k_router_gemm<32, 32, false><<<g32, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg);
-    }
-    else if (Wr32) k_router_f32<<<dim3((NE + 3) / 4, nt), 256, 0, st_>>>(Wr32, x, E, NE, mlog_.as<float>());
-    else mv_f32(*Wrp, 0, x, E, mlog_.as<float>(), NE, nt, st_);
     int * ids = msel_.as<int>();
     float * wts = (float *) (ids + (size_t) mnb_ * K), * sg = wts + (size_t) mnb_ * K;
-    if (c.qwen4) k_moe_route2<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
-    else k_moe_route<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
+    const float * shared_router = c.qwen4 ? Vv(L(il, "ffn_gate_inp_shexp.weight")) : nullptr;
+    if (!try_q4_mxfp4_router(mroute_arrivals_, nt, mv_cols_, c, Wg, Wu, Wd, Wr32,
+            shared_router, x, mlog_.as<float>(), ids, wts, sg, st_)) {
+        // 1. router logits in fp32 (the file's fp32 / bf16 weights; an fp16 GEMM could reorder near ties), softmax top K
+        static const bool rgemm = !getenv("G9_ROUTER_GEMM") || atoi(getenv("G9_ROUTER_GEMM")) != 0;   // prefill: tiled GEMM router (0: the matvec, A/B)
+        if (Wr32 && rgemm && nt > mv_cols_ && E % 32 == 0)
+        {   // G9_ROUTER_T=64: 64 x 64 tiles; default 32 x 32 (same sums, 4x the blocks: 256 experts x 512 tokens was 32 blocks)
+            static const int rt = getenv("G9_ROUTER_T") ? atoi(getenv("G9_ROUTER_T")) : 32;   // G9_ROUTER_PF=0: no tile prefetch
+            static const bool rpf = !getenv("G9_ROUTER_PF") || atoi(getenv("G9_ROUTER_PF")) != 0;
+            const dim3 g64((NE + 63) / 64, (nt + 63) / 64), g32((NE + 31) / 32, (nt + 31) / 32);
+            float * lg = mlog_.as<float>();
+            if (rt == 64) { if (rpf) k_router_gemm<64, 64, true><<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg); else k_router_gemm<64, 64, false><<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg); }
+            else if (rpf) k_router_gemm<32, 32, true><<<g32, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg);
+            else k_router_gemm<32, 32, false><<<g32, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg);
+        }
+        else if (Wr32) k_router_f32<<<dim3((NE + 3) / 4, nt), 256, 0, st_>>>(Wr32, x, E, NE, mlog_.as<float>());
+        else mv_f32(*Wrp, 0, x, E, mlog_.as<float>(), NE, nt, st_);
+        if (c.qwen4) k_moe_route2<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, shared_router, x, E, ids, wts, sg);
+        else k_moe_route<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
+    }
     const int nwe = (int) (q8_bytes(E) / 4);
     const int * srow = nullptr;
     auto nogk = [&](const DevMat & W) {
