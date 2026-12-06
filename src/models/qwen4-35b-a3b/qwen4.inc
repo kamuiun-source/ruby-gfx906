@@ -223,7 +223,7 @@ __global__ void __launch_bounds__(BS) k_hc_post_norm(float * __restrict__ R, con
     }
     ss = block_sum<BS>(ss, sh);
     const float sc = rsqrtf(ss / E + eps);
-    block_q8_1 * qr = q + ((int64_t) t * hc + s) * (E / 32);
+    block_q8_1 * qr = q ? q + ((int64_t) t * hc + s) * (E / 32) : nullptr;
     for (int j = 0; j < n; ++j) {
         const int i = j * BS + threadIdx.x;
         const float o = sc * v[j] * wr[i];
