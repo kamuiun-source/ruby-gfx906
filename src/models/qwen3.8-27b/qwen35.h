@@ -171,6 +171,7 @@ private:
     // (decode / forward_n: the (token, slot) pairs z = t K + k; a prefill chunk: rows grouped by expert, padded to 8):
     // q8_1 input (myq_), gate / up out, h (q8_1), down out; the shared expert's out; the row tables (prefill)
     DevBuf mlog_, msel_, myq_, mg_, mu_, mhq_, mdn_, msh_, mrow_;
+    DevBuf mroute_arrivals_;              // per-token completion counters for the MXFP4 router
     std::vector<int> mids_h_, mrow_h_;
     int mrows_max_ = 0, mnb_ = 0;
     bool moe_check_ = false;               // G9_MOE_CHECK=1 (debug): grouped expert matvecs vs one mv_q8 an expert, first decode step
