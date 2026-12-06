@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "vecdotq.cuh"
 #include "mv_qwen4_k_ffn.h"
+#include "mv_qwen4_ssm_lora.h"
 
 namespace g9 {
 namespace {
@@ -155,5 +156,7 @@ void qwen4_k_down_sum(const DevMat & down, const int * ids, const float * weight
         fused_down_sum<GGML_TYPE_Q6_K><<<grid, picks * wave_size, 0, stream>>>(
             down.d, down.L.mat_bytes, down.L.rg_bytes, ids, weights, shared_gate, y, shared_down.d, shared_down.L.row_bytes, sy, waves, output);
 }
+
+#include "mv_qwen4_ssm_lora.inc"
 
 } // namespace g9

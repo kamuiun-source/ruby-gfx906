@@ -5,6 +5,7 @@
 #include "qwen35.h"
 #include "qwen4_attention_lora.h"
 #include "mv_qwen4_k_ffn.h"
+#include "mv_qwen4_ssm_lora.h"
 #include "gemm.h"
 #include <cstdio>
 #include <cstdlib>
@@ -2344,8 +2345,10 @@ void Qwen35::layer_gdn(int il) {
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), zp,
             Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, Hk, c.eps, 1.0f / sqrtf((float) SV));
         const DevMat & Wo = M(L(il, "ssm_out.weight"));
-        mv_q8(Wo, 0, q8b_.p, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, 1, st_);
-        q4_add_attention_lora(L(il, "ssm_out.weight"), gn_.as<float>(), t_.as<float>(), 1, Wo.L.N);
+        if (!q4_try_ssm_out_lora(il, Wo, 1)) {
+            mv_q8(Wo, 0, q8b_.p, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, 1, st_);
+            q4_add_attention_lora(L(il, "ssm_out.weight"), gn_.as<float>(), t_.as<float>(), 1, Wo.L.N);
+        }
         return;
     }
     const int kb = mv_split(L(il, "ssm_beta.weight"), xn_.as<float>(), E, beta_.as<float>());     // tiny N: split K over blocks
@@ -2699,8 +2702,10 @@ void Qwen35::layer_gdn_n(int il, int nt) {
         Hk, H, c.eps, 1.0f / sqrtf((float) SV), nullptr);
     }
     const DevMat & Wo = M(L(il, "ssm_out.weight"));
-    mv_q8(Wo, 0, q8b_.p, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, nt, st_);
-    q4_add_attention_lora(L(il, "ssm_out.weight"), gn_.as<float>(), t_.as<float>(), nt, Wo.L.N);
+    if (!q4_try_ssm_out_lora(il, Wo, nt)) {
+        mv_q8(Wo, 0, q8b_.p, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, nt, st_);
+        q4_add_attention_lora(L(il, "ssm_out.weight"), gn_.as<float>(), t_.as<float>(), nt, Wo.L.N);
+    }
 }
 
 void Qwen35::layer_gdn_pf(int il, int nt) {

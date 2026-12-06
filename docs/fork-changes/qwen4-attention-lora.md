@@ -136,3 +136,48 @@ and 85.4% draft acceptance per repeat.
 | On | 126.7, 126.7, 126.8, 126.6, 126.7, 126.7 | 126.70 | 17.92 |
 
 After warm-up, mean decode throughput improved by 1.5%.
+
+## DeltaNet ssm_out LoRA writeback
+
+Set `G9_ATTENTION_LORA_SSM_OUT_FUSE=1` at startup to add the LoRA
+contribution during the Q4_K `ssm_out` projection's final writeback.
+For Docker, pass `-e G9_ATTENTION_LORA_SSM_OUT_FUSE=1` before the image
+name. The flag defaults to off. Use `0` or omit it for the baseline.
+It requires an `ssm_out` adapter loaded by `G9_ATTENTION_LORA` and is
+independent of the QKV/Z and Q/K/V batching flags.
+
+The low-rank A projection still uses the original FP32 activation.
+The fused writeback preserves the base's Q8_1 input, FP32 summation
+order, and the LoRA B projection's rank-order FMA. The path handles
+one to three tokens in one grid on the standard V4 Q4_K layout for the
+4096-by-2048 projection with a rank-16 adapter. Wide prefill, unsupported
+layouts or ranks, and custom matvec tuning use the existing path.
+
+### MI50 ssm_out writeback A/B
+
+The dealignai Q4_K_M model used the same 512 prompt token IDs and generated
+128 tokens with external MTP width 2, F16 KV, and a 131,072-token context.
+Both LoRAs, the DeltaNet QKV/Z and Attention Q/K/V batches, the MoE router
+and FFN fusions, and both BF16 HyperConnections optimizations stayed on.
+
+All 248,320 FP32 logits matched bit for bit on eight rows covering one
+prefill, three direct decode steps, one draft, and three verification
+positions. ROCm tracing covered 30 DeltaNet layers per forward pass.
+The table sums GPU kernel time for `ssm_out` and its LoRA operations
+within the captured passes.
+
+| Captured passes | Off launches | On launches | Off GPU time (ms) | On GPU time (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Three direct decode steps | 270 | 180 | 3.293 | 2.656 |
+| One three-token verification | 120 | 60 | 1.896 | 1.148 |
+
+Decode performance was measured in off/on/on/off order. Each model
+session ran two warm-ups and three timed repeats. The generated text,
+48 MTP cycles, and 85.4% draft acceptance matched in every repeat.
+
+| ssm_out LoRA writeback | Warm decode samples (tok/s) | Mean decode (tok/s) | Mean verify body (ms/cycle) |
+| --- | --- | ---: | ---: |
+| Off | 126.5, 126.6, 126.5, 126.8, 126.8, 126.8 | 126.67 | 17.93 |
+| On | 131.8, 131.7, 131.8, 132.2, 132.2, 132.2 | 131.98 | 17.07 |
+
+Mean decode throughput improved by 4.2%.
