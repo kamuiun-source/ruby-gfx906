@@ -40,7 +40,7 @@ const float * Qwen35::q4_prefill_image(const float * embd, int nx, int ny, bool 
             q4_body(nt, base, n_past_, pm_ > 0 ? 2 : 0);
             if (c_.ple_layer >= 0) ple_commit(nullptr, nt);
             if (i + 1 == chunks)
-                mv(q4_lm(f_), xn_.as<float>() + (size_t) (nt - 1) * E, E, logits_.as<float>(), 1);
+                q4_output(xn_.as<float>() + (size_t) (nt - 1) * E, logits_.as<float>());
             if (use_mtp) {
                 const size_t row_bytes = (size_t) HW * sizeof(float);
                 G9_CK(hipMemcpyAsync(hcat_.p, hpend_.p, row_bytes, hipMemcpyDeviceToDevice, st_));

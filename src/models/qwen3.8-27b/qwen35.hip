@@ -1972,7 +1972,10 @@ __global__ void k_moe_out(const float * __restrict__ dn, int K, int n, const flo
 
 static std::string L(int il, const char * n) { return "blk." + std::to_string(il) + "." + n; }
 
+#include "qwen4_output_lora.inc"
+
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : f_(f), c_(c), o_(o) {
+    q4_output_lora_ = load_q4_output_lora(f, c);
     G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
     fuse_ = getenv("G9_NO_FUSE") == nullptr;
     emb_ = &f.at("token_embd.weight");
@@ -2009,15 +2012,16 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
             if (n >= 0) fprintf(stderr, "g9: tune %s: %d entries\n", tp.c_str(), n);
         }
     }
-    w_.load(f,
-        [&](const TensorInfo & t) {   // qwen4exp: ple_conv1d (F16 taps), the [n_embd, hc] norm gammas and the router (raw
-                                      // fp32 rows for k_router_f32) are arrays too
-            if (c.qwen4 && t.name.find("ffn_gate_inp.weight") != std::string::npos) return false;
-            return t.n_dims >= 2 && t.name.find("ssm_conv1d") == std::string::npos && t.name.find("ple_conv1d") == std::string::npos &&
-                   t.name.find("norm") == std::string::npos;
-        },
+    // Qwen4 keeps the PLE convolution taps, HC norm weights and router rows as arrays.
+    const auto is_mat = [&](const TensorInfo & t) {
+        if (c.qwen4 && t.name.find("ffn_gate_inp.weight") != std::string::npos) return false;
+        return t.n_dims >= 2 && t.name.find("ssm_conv1d") == std::string::npos && t.name.find("ple_conv1d") == std::string::npos &&
+               t.name.find("norm") == std::string::npos;
+    };
+    w_.load(f, is_mat,
         [&](const TensorInfo & t) {
             if (t.name == "token_embd.weight") return !tied;
+            if (c.qwen4 && t.name == "per_layer_token_embd.weight") return true;   // gathered from the host mmap
             if (!o.load_mtp && t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) >= n_trunk) return true;
             return false;
         });
@@ -2074,7 +2078,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
         mf_->open(o.mtp_path);
         const std::string pre = "blk." + std::to_string(c.n_layer) + ".";
         if (!mf_->find(pre + "nextn.eh_proj.weight")) throw std::runtime_error("qwen35: " + o.mtp_path + " has no " + pre + "nextn block");
-        mw_.load(*mf_, [](const TensorInfo & t) { return t.n_dims >= 2; },
+        mw_.load(*mf_, is_mat,
                  [&](const TensorInfo & t) { return t.name.rfind(pre, 0) != 0; });
         kv_k_[c.n_layer].alloc(qsa_kv_rows(c, o) * c.n_head_kv * kv_rb_);
         kv_v_[c.n_layer].alloc(qsa_kv_rows(c, o) * c.n_head_kv * kv_rb_);

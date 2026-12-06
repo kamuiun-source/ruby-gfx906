@@ -27,6 +27,7 @@ struct QwenOptions {
 };
 
 class Gemm;
+struct Qwen4OutputLora;
 
 class Qwen35 {
 public:
@@ -188,6 +189,9 @@ private:
     void build_commit_table(const std::vector<DevBuf> & ssm, const std::vector<DevBuf> & conv, DevBuf & cl);
 
     // ---- qwen4exp (QwenConfig::qwen4): qwen4.inc (kernels), qwen4_host.inc (these). DRAFT: one slot, dense QSA (phase 1)
+    std::unique_ptr<Qwen4OutputLora> q4_output_lora_;
+    void q4_output(const float * hidden, float * logits, int rows = 1);
+    void q4_add_output_lora(const float * hidden, float * logits, int rows, int count);
     const float * q4_decode(int token, const float * embd, const int * pos4);
     void q4_forward_n(const int32_t * toks, int n);
     const float * q4_prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits);

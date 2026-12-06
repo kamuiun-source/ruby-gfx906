@@ -42,6 +42,7 @@ FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
     const bool tied = f.find("output.weight") == nullptr;
     for (auto & t : f.tensors()) {
         if (t.name == "token_embd.weight" && !tied) continue;
+        if (c.qwen4 && t.name == "per_layer_token_embd.weight") continue;   // read from the host mmap
         if (!load_mtp && t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) >= c.n_layer) continue;
         p.weights += mat_bytes(t);
     }

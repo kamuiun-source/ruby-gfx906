@@ -6,8 +6,6 @@
 // MoE -> combine; h (the MTP input) = R; the final mixer output_hc_* -> lm head. Phase 1 runs the attention layers dense,
 // which is upstream's QSA exactly while a token sees at most idx_topk / idx_pool complete blocks (<= 2051 tokens).
 
-static const char * q4_lm(const GGUFFile & f) { return f.find("output.weight") ? "output.weight" : "token_embd.weight"; }
-
 // hinj_ holds two halves (the fused mixer reads the previous inject from one and writes the new one to the other); the
 // half with the latest inject
 float * Qwen35::q4_inj() { return hinj_.as<float>() + (size_t) hinj_p_ * (hinj_.n / 8); }
@@ -269,7 +267,6 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
 
 const float * Qwen35::q4_decode(int token, const float * embd, const int * pos4in) {
     const QwenConfig & c = c_;
-    const int E = c.n_embd;
     if (n_past_ + 1 > o_.n_ctx) throw std::runtime_error("qwen4: context full");
     if (token >= 0) { embed_row(f_, *emb_, token, hrow_.data()); embd = hrow_.data(); }
     q4_embed(embd, 1);
@@ -278,7 +275,7 @@ const float * Qwen35::q4_decode(int token, const float * embd, const int * pos4i
     const int32_t tk = token;
     if (c.ple_layer >= 0) ple_prep(&tk, 1);
     q4_body(1, pos4, n_past_, 0);
-    mv(q4_lm(f_), xn_.as<float>(), E, logits_.as<float>());
+    q4_output(xn_.as<float>(), logits_.as<float>());
     if (c.ple_layer >= 0) ple_commit(&tk, 1);
     ++n_past_;
     kvh_flush();
@@ -298,7 +295,7 @@ void Qwen35::q4_forward_n(const int32_t * toks, int n) {
     int pos4[4] = {pp0, pp0, pp0, pp0};
     q4_body(n, pos4, n_past_, 1);
     if (prof_lm) G9_CK(hipEventRecord(prof_lm, st_));
-    mv(q4_lm(f_), xn_.as<float>(), E, logits_.as<float>(), n);
+    q4_output(xn_.as<float>(), logits_.as<float>(), n);
     last_n_ = n;
 }
 
@@ -344,11 +341,11 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
         if (all_logits)
             for (int r = 0; r < P; r += NMAX) {
                 const int k = std::min(NMAX, P - r);
-                mv(q4_lm(f_), xn_.as<float>() + (size_t) r * E, E, logits_.as<float>(), k);
+                q4_output(xn_.as<float>() + (size_t) r * E, logits_.as<float>(), k);
                 G9_CK(hipMemcpyAsync(all_logits + (size_t) (s + r) * V, logits_.p, (size_t) k * V * 4, hipMemcpyDeviceToHost, st_));
                 G9_CK(hipStreamSynchronize(st_));
             }
-        if (s + P == n) mv(q4_lm(f_), xn_.as<float>() + (size_t) (P - 1) * E, E, logits_.as<float>(), 1);   // before the MTP pass reuses xn_
+        if (s + P == n) q4_output(xn_.as<float>() + (size_t) (P - 1) * E, logits_.as<float>());   // before the MTP pass reuses xn_
         if (mtp_on_ && mtp_pairs) pairs(hbuf_.as<float>(), P, toks + s, n_past_);
         n_past_ += P;
         kvh_flush();
@@ -394,7 +391,8 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
         else { Wr.L.N = std::min<int64_t>((mtp_vocab + 63) / 64 * 64, Wo.L.N); Wr.L.n_rg = (Wr.L.N + 63) / 64; }
         mvq(Wr, mtplog_.as<float>());   // q8_ holds xn_ row 0 (k_hc_mix)
         mtp_nlog_ = (int) Wr.L.N;
-    } else mv(q4_lm(f_), xn_.as<float>(), E, mtplog_.as<float>(), 1);
+        q4_add_output_lora(xn_.as<float>(), mtplog_.as<float>(), 1, mtp_nlog_);
+    } else q4_output(xn_.as<float>(), mtplog_.as<float>());
     return mtplog_.as<float>();
 }
 
