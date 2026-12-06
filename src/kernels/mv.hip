@@ -209,6 +209,7 @@ void quantize_q8_1(const float * x, void * y, int64_t K, int nt, hipStream_t s) 
 
 #include "mv_fast.inc"
 #include "mv_mmq.inc"
+#include "mv_mmq_mxfp4.inc"
 #include "mmq_kq.inc"
 #include "mv_row.inc"
 
@@ -686,6 +687,7 @@ int mv_mmq_cols(const DevMat & W) {
     static const int env = getenv("G9_MMQ_NC") ? atoi(getenv("G9_MMQ_NC")) : 16;   // measured: 16 > 8 > 32 > 64 (Inkling UD prefill)
     const V4Layout & L = W.L;
     if (L.row || !W.quant() || L.rem != 0 || g_generic) return 0;
+    if (L.type == GGML_TYPE_MXFP4) return mxfp4_mmq_cols(L, env);
     static const bool iq4 = !getenv("G9_MMQ_IQ4") || atoi(getenv("G9_MMQ_IQ4")) != 0;   // 0: IQ4_XS experts on the items matvec
     static const bool iq3 = !getenv("G9_MMQ_IQ3") || atoi(getenv("G9_MMQ_IQ3")) != 0;   // 0: IQ3_XXS / IQ3_S experts on the items matvec
     const bool kq = L.type == GGML_TYPE_Q4_K || L.type == GGML_TYPE_Q5_K || L.type == GGML_TYPE_Q6_K || (iq4 && L.type == GGML_TYPE_IQ4_XS) ||
@@ -746,6 +748,7 @@ bool mv_mmq_items(const DevMat & W, const int * items, int n, const void * y, in
     const int2 * it = (const int2 *) items;
     const block_q8_1 * yb = (const block_q8_1 *) y;
     switch (W.L.type) {
+        case GGML_TYPE_MXFP4: return mxfp4_mmq_items(W, nc, it, n, yb, ys, out, os, s);
         case GGML_TYPE_NVFP4: launch_mmq<GGML_TYPE_NVFP4>(W, nc, it, n, yb, ys, out, os, s); return true;
         case GGML_TYPE_Q8_0:  launch_mmq<GGML_TYPE_Q8_0>(W, nc, it, n, yb, ys, out, os, s); return true;
         case GGML_TYPE_Q4_K:  launch_mmqk<GGML_TYPE_Q4_K>(W, nc, it, n, yb, ys, out, os, s); return true;
