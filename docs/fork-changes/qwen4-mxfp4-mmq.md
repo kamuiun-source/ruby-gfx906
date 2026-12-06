@@ -8,6 +8,14 @@ pass `-e G9_MMQ_MXFP4=1` to `docker run` before the image name. With
 `G9_MMQ_MXFP4_LOG=1`, Ruby logs the first MXFP4 MMQ launch and its tile width.
 The benchmark used `G9_MMQ_NC=16` and kept MoE MMQ enabled.
 
+Leave `G9_MOE_LOOP` unset when starting the server with MXFP4 MMQ.
+The presence of `G9_MOE_LOOP` selects individual expert launches during
+prefill, including when its value is `0`. For a native launch, use
+`env -u G9_MOE_LOOP G9_MMQ_MXFP4=1` before the server command. For
+Docker, omit `-e G9_MOE_LOOP` and remove it from any env file. The
+[MI50 server launch](qwen4-vision.md#mi50-server-with-mxfp4-mmq) lists
+the complete text-and-image configuration.
+
 ## 32K prefill with cold PLE
 
 Measured on 2026-12-06 with one Instinct MI50 32 GiB (gfx906) and the split
@@ -34,6 +42,34 @@ The stock image was `ghcr.io/g0ldd1/ruby-gfx906` at digest
 `sha256:d889f94596fa86e68e1d6a600c07dcce38a8bc917aceab28c1fe26fa1b824813`.
 Both modified runs used the same `g9-gen` built from `70b0d22` and mounted
 into that image.
+
+## MI50 server comparison with and without the MoE loop
+
+Measured on 2026-12-06 using the same `g9-server` build on one MI50,
+with a 131,072-token context, F16 KV, MTP depth 2, `G9_PCHUNK=2048`,
+greedy sampling, and seed 12345. `G9_MMQ_MXFP4=1` was set in both
+launches. The second launch removed `G9_MOE_LOOP=1` so the batched MMQ
+path could run. Each row compares identical text requests.
+
+| Text workload | `G9_MOE_LOOP=1` | `G9_MOE_LOOP` unset |
+|---|---:|---:|
+| 6,181 input tokens, uncached prefill (one request each) | 18.02 s / 343 tok/s | 6.76 s / 914 tok/s |
+| 548 input tokens, 128 generated, uncached decode (one request each) | 152.7 tok/s | 145.0 tok/s |
+| Same 548-token request repeated, decode (mean of four) | 157.8 tok/s | 154.7 tok/s |
+
+The 6,181-token prefill was 2.67× faster with the loop unset. For the
+548-token repeated request, both configurations reused 547 prompt tokens.
+The continuation kept the expected maintenance log format, with some
+different generated team names and numbers. Generating 128 tokens took
+47 MTP cycles with the loop set and 48 with it unset.
+
+With the loop unset, the server passed a Japanese arithmetic prompt, a
+Japanese JSON extraction prompt, and a 6,281-token retrieval prompt
+with three reference codes placed near the beginning, middle, and end.
+The English response included all requested museum details in two
+sentences. The generated Python interval-merging function passed six
+runtime cases covering empty input, an unsorted list, overlapping and
+touching intervals, disjoint adjacent intervals, and input preservation.
 
 ## Numerical comparison
 

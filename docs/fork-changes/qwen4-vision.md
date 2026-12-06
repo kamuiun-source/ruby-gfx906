@@ -57,6 +57,47 @@ values. It removes mask and attention-sink handling from the compiled
 kernel, and preserves the reference tile geometry and key splits. The
 first tuned launch is logged as `G9_VISION_FA72`.
 
+## MI50 server with MXFP4 MMQ
+
+On the machine used for the benchmarks, the stopped container can be
+started again with its saved configuration:
+
+```sh
+docker start ruby-qwen4-vision-interactive-f16-fa72-exact-mmq
+curl -fsS http://127.0.0.1:18081/health
+```
+
+To recreate it, set `model_dir` to the host directory mounted at
+`/models`. Set `trunk`, `ple`, and `projector` to the model paths inside
+that mount, and set `render_node` to the MI50 render device. Run from
+the checkout with the HIP-enabled `build/bin/g9-server` already built.
+
+```sh
+model_dir=/absolute/path/to/llm_models
+trunk=/models/path/to/MODEL-trunk.gguf
+ple=/models/path/to/MODEL-ple.gguf
+projector=/models/path/to/mmproj-Qwen4-35B-A3B-Uncensored-ja-fixed-F16-from-BF16.gguf
+render_node=/dev/dri/renderD128
+ruby_image=ghcr.io/g0ldd1/ruby-gfx906@sha256:d889f94596fa86e68e1d6a600c07dcce38a8bc917aceab28c1fe26fa1b824813
+
+docker run -d --name ruby-qwen4-vision-interactive-f16-fa72-exact-mmq \
+  --device /dev/kfd --device "$render_node" \
+  --mount "type=bind,source=$model_dir,target=/models,readonly" \
+  --mount "type=bind,source=$PWD/build/bin/g9-server,target=/usr/local/bin/g9-server,readonly" \
+  -p 127.0.0.1:18081:8080 \
+  -e "G9_PLE=$ple" -e G9_PCHUNK=2048 -e G9_MMQ_MXFP4=1 \
+  -e G9_MXFP4_GATE_UP=1 -e G9_MXFP4_DOWN=1 -e G9_MXFP4_ROUTER_FUSE=1 \
+  -e G9_BF16_HC_NT3=1 -e G9_HC_BF16_FUSE=1 -e G9_HC_BF16_FUSE_NT3=1 \
+  -e G9_HC_BF16_FUSE_LOG=1 -e G9_VISION_GPU=1 -e G9_VISION_FA72=1 \
+  "$ruby_image" g9-server "$trunk" --host 0.0.0.0 --port 8080 \
+  --ctx 131072 --kv f16 --mtp 2 --no-think --alias Qwen4-35B-A3B \
+  --mmproj "$projector"
+```
+
+Keep `G9_MOE_LOOP` unset, including in any env file supplied to Docker.
+See the [text speed and output checks](qwen4-mxfp4-mmq.md#mi50-server-comparison-with-and-without-the-moe-loop)
+for the measured effects of this setting.
+
 ## MI50 verification
 
 On one MI50 32 GiB, tested the Qwen4 MXFP4 trunk and split PLE at a
@@ -122,3 +163,23 @@ shape. Its 9,400,320 FP32 outputs matched bit for bit. On the real
 image, all 4,177,920 image embedding values and all 248,320 logits
 from the first generation step also matched bit for bit. All four
 server trials returned `blue circle`.
+
+### MI50 image prefill with the MoE loop unset
+
+Reused the same 1920 × 1080 PNG, prompt, FP16 `--mmproj`, and server
+binary on 2026-12-06. Both launches used the HIP encoder,
+`G9_VISION_FA72=1`, `G9_MMQ_MXFP4=1`, a 2,048-token prefill chunk,
+a 131,072-token context, F16 KV, and MTP depth 2. The loop-unset run
+used the same separate 512 × 512 warm-up image. The measured request
+had zero image-encoder and prompt cache hits. It prefills 2,086
+prompt tokens, including 2,040 image embedding rows.
+
+| Metric | `G9_MOE_LOOP=1` (previous mean of two) | `G9_MOE_LOOP` unset (one run) |
+|---|---:|---:|
+| Image encoding | 1.923 s | 1.920 s |
+| Language-model prefill after encoding | 5.951 s | 1.809 s |
+| Language-model prefill throughput | 351 tok/s | 1,153 tok/s |
+| Full HTTP request | 7.922 s | 3.825 s |
+
+The language-model prefill was 3.29× faster. Both configurations
+answered `blue circle`.
