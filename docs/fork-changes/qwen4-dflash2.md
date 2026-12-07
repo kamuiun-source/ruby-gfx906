@@ -146,3 +146,35 @@ Each timed request generated 256 tokens and reused zero prompt tokens.
 
 Mean throughput improved by 11.9%. Generated text, verification cycle
 counts, and the drafted and accepted token counts matched across sessions.
+
+## MI50 width comparison after six-token optimizations
+
+The retest used revision `7f66a4a`, the same MI50 and server binary
+for all three modes, Soya Qwen4-35B-A3B MXFP4 with split PLE, one
+slot, a 131,072-token context with F16 KV, and temperature zero.
+Both six-token flags were enabled in every session. The server logs
+confirmed that both kernels dispatched at DFlash2 width 5.
+
+The same six English prompts were measured twice per mode. Sessions
+ran in the order MTP 2, DFlash2 3, DFlash2 5, DFlash2 5, DFlash2 3,
+MTP 2. Each session ran two 128-token warm-up requests. Each measured
+request generated 256 tokens and reused zero prompt tokens. All three
+modes returned the same text as ordinary decode on every prompt.
+
+| Prompt | MTP width 2 (tok/s) | DFlash2 width 3 (tok/s) | DFlash2 width 5 (tok/s) |
+| --- | ---: | ---: | ---: |
+| Math | 137.19 | 134.90 | **138.02** |
+| Code generation | 134.59 | **141.56** | 138.77 |
+| List | **128.14** | 103.33 | 96.36 |
+| Prose | **116.39** | 102.62 | 90.48 |
+| Code editing | 156.09 | 173.90 | **203.59** |
+| Reference retrieval | 142.87 | 149.55 | **157.00** |
+| Six-prompt arithmetic mean | 135.88 | 134.31 | **137.37** |
+| Total tokens divided by total decode time | **134.77** | 129.47 | 127.22 |
+
+DFlash2 width 5 led the arithmetic mean, which gives each prompt
+equal weight. MTP width 2 completed the 3,072 timed output tokens
+fastest at **22.79 s**, followed by DFlash2 width 3 at **23.73 s**
+and width 5 at **24.15 s**. These times cover generation after
+prefill. Width 5's code-editing gain lifted its arithmetic mean,
+while its slower list and prose runs increased the total decode time.
