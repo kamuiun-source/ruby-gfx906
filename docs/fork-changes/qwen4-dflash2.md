@@ -107,3 +107,42 @@ the flag off and on. The on arm logged the six-token kernel launch.
 A separate marker-only profile measured target verification at
 28.42 ms/cycle off and 24.41 ms/cycle on for code editing.
 For prose it measured 27.15 ms/cycle off and 25.08 ms/cycle on.
+
+## Six-token Q8_0 matvec weight sharing
+
+Set `G9_Q8_0_MV_NT6=1` before startup to share V4 Q8_0 matrix weights
+across the six verification rows used at DFlash2 width 5. The flag
+defaults to off. For Docker, pass `-e G9_Q8_0_MV_NT6=1` before the
+image name. It is independent of the BF16 HyperConnections flags.
+
+The fused launch keeps the existing Q8_1 inputs, the split-K
+partition and the FP32 accumulation order for each row. Short
+verification batches, ROW layout and the generic, single-column or
+legacy matvec overrides use their current paths.
+
+With the six-token BF16 HyperConnections fusion enabled in both arms,
+the numerical check used the same 128 input token IDs. Across 170
+comparison rows including partial commits, all 248,320 logits per row
+matched one-token decode byte for byte with the flag off and on. The
+on arm logged the six-token Q8_0 dispatch.
+
+### MI50 six-token Q8_0 matvec A/B
+
+The server used the same six English prompts, Soya MXFP4 and Q8_0
+drafter, DFlash2 width 5, 128K configured context and F16 KV. Both
+arms enabled the six-token BF16 HyperConnections fusion. The four
+sessions ran off/on/on/off, with two warm-up requests per session.
+Each timed request generated 256 tokens and reused zero prompt tokens.
+
+| Prompt | Off (tok/s) | On (tok/s) |
+| --- | ---: | ---: |
+| Math | 123.26 | 137.09 |
+| Code generation | 123.95 | 138.40 |
+| List | 86.39 | 96.54 |
+| Prose | 80.57 | 90.07 |
+| Code editing | 182.76 | 204.78 |
+| Reference retrieval | 143.10 | 161.47 |
+| Six-prompt arithmetic mean | 123.34 | 138.06 |
+
+Mean throughput improved by 11.9%. Generated text, verification cycle
+counts, and the drafted and accepted token counts matched across sessions.

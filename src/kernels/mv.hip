@@ -516,7 +516,10 @@ static void dispatch_f(const DevMat & W, int64_t m, const float * x, int64_t xs,
     }
 }
 
+#include "mv_q8_0_nt6.inc"
+
 void mv_q8(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out, int64_t os, int nt, hipStream_t s, int ks, int64_t ps) {
+    if (try_mv_q8_0_nt6(W, m, y, ys, out, os, nt, s, ks, ps)) return;
     const block_q8_1 * yb = (const block_q8_1 *) y;
     if (W.L.row) {   // ks is always 1 here (mv_splits)
         const int cmax = (W.L.K / 32 + 255) / 256 <= 2 ? 4 : 2;   // row_launch1: chunks a thread x columns <= 8
