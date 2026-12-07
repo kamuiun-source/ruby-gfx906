@@ -23,6 +23,7 @@
 #include "gguf_file.h"
 #include "config.h"
 #include "qwen35.h"
+#include "qwen4_dflash2.h"
 #include "inkling.h"
 #include "text.h"
 #include "ckpt.h"
@@ -155,7 +156,7 @@ struct GenEngine {
 //   so greedy output is the same either way.
 class Engine : public GenEngine {
 public:
-    Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax)
+    Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax, const DFlash2Options & dflash)
         : mtp_d_(mtp_d), n_ctx_(n_ctx), bmax_(std::max(1, std::min(bmax, (int) Qwen35::BMAX))) {
         tx = std::make_unique<Text>(path);
         f_.open(path);
@@ -163,6 +164,11 @@ public:
         if (mc_.arch != Arch::QWEN35) throw std::runtime_error("g9-server: only qwen35 so far");
         if (n_slots < 1) n_slots = 1;
         QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8; o.n_slots = n_slots;
+        if (!dflash.path.empty()) {
+            drafter_ = std::make_unique<Qwen4DFlash2>(dflash, f_, n_ctx);
+            fit_ctx(fit_qwen(f_, mc_.qwen, false, kv_q8, 4, ""), n_ctx, true, n_slots, path);
+            o.dflash_verify = true;
+        }
         m_ = std::make_unique<Qwen35>(f_, mc_.qwen, o);
         if (mtp_d_ > 0 && !m_->has_mtp()) { fprintf(stderr, "g9-server: no MTP head: --mtp off\n"); mtp_d_ = 0; }
         S_.resize(n_slots);
@@ -213,6 +219,8 @@ private:
         uint64_t used = 0;                        // last use (least recently used goes first)
         // the request's decoding state
         int mode = 0;                             // 0 plain sampling, 1 greedy MTP, 2 sampled MTP
+        bool dflash = false;
+        int drafted = 0;
         bool mtp_live = false;                    // MTP state current: ran alone since the prompt
         size_t mtp_n = 0;                         // leading tokens of cur whose MTP state (MTP KV, pending h) is current
         bool done = false;
@@ -255,12 +263,15 @@ private:
     void finish(int s) {
         Slot & S = S_[s];
         Job & j = *S.job;
+        if (S.dflash) drafter_->finish();
         j.out.t_gen = std::chrono::duration<double>(clk::now() - S.t1).count();
         const GenOut & o = j.out;
         fprintf(stderr, "g9-server: slot %d: prompt %d (%d reused), %d generated (%s), %.1f tok/s, %s%s",
                 s, o.n_prompt, o.n_reused, o.n_gen, o.finish.c_str(), o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0,
-                S.mode == 0 ? "plain" : S.mode == 1 ? "greedy" : "sampled", S.mode && !o.cycles ? " (MTP off: shared)" : "");
-        if (o.cycles) fprintf(stderr, ", %d MTP cycles (%.2f drafts accepted a cycle)", o.cycles, (double) o.accepted / o.cycles);
+                S.dflash ? "DFlash2" : S.mode == 0 ? "plain" : S.mode == 1 ? "greedy" : "sampled", S.mode && !o.cycles ? " (MTP off: shared)" : "");
+        if (S.dflash && o.cycles)
+            fprintf(stderr, ", width %d, %d cycles, accepted %d/%d", drafter_->depth(), o.cycles, o.accepted, S.drafted);
+        else if (o.cycles) fprintf(stderr, ", %d MTP cycles (%.2f drafts accepted a cycle)", o.cycles, (double) o.accepted / o.cycles);
         if (prof_ && pf_steps_) fprintf(stderr, "; engine since last: %d plain steps (mean width %.2f), decode %.1f ms, pick %.1f ms, emit %.1f ms a step",
                                         pf_steps_, (double) pf_cols_ / pf_steps_, pf_dec_ / pf_steps_, pf_pick_ / pf_steps_, pf_emit_ / pf_steps_);
         fprintf(stderr, "\n");
@@ -290,6 +301,8 @@ private:
         return t;
     }
 
+#include "g9-server-dflash2.inc"
+
     // a request on slot s: prefix reuse / checkpoint, prefill, the first token
     void start(int s) {
         Slot & S = S_[s];
@@ -307,6 +320,8 @@ private:
         const hipStream_t st = m.stream();
         const int E = mc_.qwen.n_embd, NM = Qwen35::NMAX;
         auto t0 = clk::now();
+        S.dflash = drafter_ && j.r.imgs.empty() && j.r.sp.temp <= 0.f;
+        if (S.dflash) { start_dflash(S, t0); return; }
         // ---- prefix reuse
         size_t L = 0;
         while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;
@@ -523,7 +538,8 @@ private:
             }
             if (act.empty()) continue;
             try {
-                if (act.size() == 1 && S_[act[0]].mtp_live) mtp_cycle(act[0]);
+                if (act.size() == 1 && S_[act[0]].dflash) dflash_cycle(S_[act[0]]);
+                else if (act.size() == 1 && S_[act[0]].mtp_live) mtp_cycle(act[0]);
                 else plain_step(act);
             } catch (const std::exception & e) {
                 for (int s : act) { S_[s].job->err = e.what(); S_[s].done = true; S_[s].cur.clear(); S_[s].mtp_n = 0; }
@@ -535,6 +551,7 @@ private:
     GGUFFile f_;
     ModelConfig mc_;
     std::unique_ptr<Qwen35> m_;
+    std::unique_ptr<Qwen4DFlash2> drafter_;
     std::vector<Slot> S_;
     int mtp_d_, n_ctx_, bmax_;
     uint64_t tick_ = 0;
@@ -692,12 +709,16 @@ int main(int argc, char ** argv) {
     }
     if (alias.empty()) { alias = argv[1]; alias = alias.substr(alias.find_last_of('/') + 1); }
     Arch arch = Arch::QWEN35;
+    DFlash2Options dflash;
     try {   // check the model fits before loading it; the default context shrinks to what fits
         vram_limit_from_env();
         GGUFFile ff;
         ff.open(argv[1]);
         const ModelConfig mc = load_config(ff);
         arch = mc.arch;
+        dflash = DFlash2Options::from_env();
+        if (!dflash.path.empty() && (arch != Arch::QWEN35 || !mc.qwen.qwen4 || mtp_d || n_slots != 1))
+            throw std::runtime_error("DFlash2 requires Qwen4, one slot, and --mtp disabled");
         if (arch != Arch::QWEN35 && arch != Arch::INKLING) throw std::runtime_error("unsupported architecture");
         if (arch == Arch::INKLING) {
             if (n_slots > 1 || !mmproj.empty()) throw std::runtime_error("Inkling: no --slots > 1 or --mmproj");
@@ -711,7 +732,7 @@ int main(int argc, char ** argv) {
     std::unique_ptr<GenEngine> engp;
     try {
         if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8);
-        else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax);
+        else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, dflash);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;
     print_vram_use("g9-server");

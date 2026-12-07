@@ -17,6 +17,7 @@ namespace g9 {
 
 struct QwenOptions {
     int n_ctx = 4096;
+    bool dflash_verify = false; // reserve one extra verification row for five DFlash2 drafts
     bool load_mtp = true;
     std::string mtp_path;   // a GGUF holding blk.<n_layer> (nextn), for files without one
     bool kv_q8 = false;     // q8_0 KV cache (272-byte rows; G9_KV=q8_0 also turns it on)
@@ -69,6 +70,10 @@ public:
     // of every token (logits_n(i), device), the output-normed hidden of every token (h_n(i), device); KV rows are
     // written for all n. Per token the arithmetic is decode()'s, so the logits match decode() bit for bit.
     void forward_n(const int32_t * toks, int n);
+    static constexpr int DFLASH_VERIFY_MAX = 6;
+    int verify_capacity() const { return o_.dflash_verify ? DFLASH_VERIFY_MAX : NMAX; }
+    using AttentionInput = void (*)(void *, int layer, int pos, int rows, const float *, hipStream_t);
+    void set_attention_input(AttentionInput tap, void * data) { attention_input_ = tap; attention_input_data_ = data; }
     void commit(int a);                             // keep the first a tokens of the last forward_n (GDN / conv, n_past)
     const float * logits_n(int i) const { return logits_.as<float>() + (size_t) i * c_.n_vocab; }
     const float * h_n(int i) const { return hbuf_.as<float>() + (size_t) i * h_width(); }
@@ -120,6 +125,8 @@ private:
     std::vector<DevBuf> & st_conv(int s) { return s == slot_ ? conv_ : park_[s].conv; }
     int & st_np(int s) { return s == slot_ ? n_past_ : park_[s].n_past; }
     int & st_po(int s) { return s == slot_ ? pos_off_ : park_[s].pos_off; }
+    AttentionInput attention_input_ = nullptr;
+    void * attention_input_data_ = nullptr;
     int mv_cols_ = NMAX;                   // matvec (not GEMM) up to this many columns (decode_batch: BMAX)
     void mv(const std::string & name, const float * x, int64_t K, float * out, int nt = 1, bool add_lora = true);   // quantise x (if needed) + matvec
     // several matrices on the same x; a prefill chunk runs them as one GEMM (G9_GEMM_NOFUSE=1: separately)

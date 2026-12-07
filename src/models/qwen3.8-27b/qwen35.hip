@@ -1982,7 +1982,7 @@ static std::string L(int il, const char * n) { return "blk." + std::to_string(il
 #include "qwen4_k_ffn.inc"
 
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : f_(f), c_(c), o_(o) {
-    q4_output_lora_ = load_q4_output_lora(f, c);
+    q4_output_lora_ = load_q4_output_lora(f, c, verify_capacity());
     G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
     fuse_ = getenv("G9_NO_FUSE") == nullptr;
     emb_ = &f.at("token_embd.weight");
@@ -2101,7 +2101,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
             conv_[il].alloc((size_t) c.conv_dim() * (c.ssm_conv - 1) * 4 * 2);   // ping-pong halves (k_gdn_head; the old path uses half 0)
         }
     }
-    const size_t E = c.n_embd, F = c.n_ff, NM = NMAX;
+    const size_t E = c.n_embd, F = c.n_ff, NM = verify_capacity();
     pm_ = getenv("G9_PCHUNK") ? atoi(getenv("G9_PCHUNK")) : o.prefill_chunk;
     if (getenv("G9_PF_MIN")) pf_min_ = atoi(getenv("G9_PF_MIN"));
     if (pm_ > 0 && pm_ <= (int) NMAX) pm_ = 0;
@@ -2199,7 +2199,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
 
 void Qwen35::build_commit_table(const std::vector<DevBuf> & ssm, const std::vector<DevBuf> & conv, DevBuf & cl) {
     const QwenConfig & c = c_;
-    const size_t SV = c.ssm_state, H = c.ssm_v_heads, Hk = c.ssm_k_heads, NM = NMAX;
+    const size_t SV = c.ssm_state, H = c.ssm_v_heads, Hk = c.ssm_k_heads, NM = verify_capacity();
     std::vector<GdnCommitL> tab;
     int r = 0;
     for (int il = 0; il < c.n_layer; ++il) {
@@ -2405,7 +2405,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         return;
     }
     static const bool apf_old = getenv("G9_ATTN_PF_OLD") != nullptr;
-    if (nt > NMAX && gemm_ && !kvq8_ && !attn_old_ && !apf_old) {   // prefill chunk: attention as GEMMs over the f16 cache
+    if (nt > (c.qwen4 ? mv_cols_ : NMAX) && gemm_ && !kvq8_ && !attn_old_ && !apf_old) {   // prefill chunk: attention as GEMMs over the f16 cache
         gemm_->attn(q_.as<float>(), kv_k_[il].p, kv_v_[il].p, gate_.as<float>(), ao_.as<float>(), nt, pbase, c.n_head, c.n_head_kv, hd,
                     c.attn_scale);
         mv(L(il, "attn_output.weight"), ao_.as<float>(), (int64_t) c.n_head * hd, t_.as<float>(), nt);
@@ -2663,7 +2663,7 @@ void Qwen35::layer_gdn_n(int il, int nt) {
     // C + inner apart, z after each row's qkv. G9_QKVZ_N=0: two matvecs into qkvs (conv_dim apart) and z_
     static const bool qzn = !getenv("G9_QKVZ_N") || atoi(getenv("G9_QKVZ_N")) != 0;
     const DevMat * Wm = c.qwen4 && nb && qzn ? q4_qkvz_mat(il) : nullptr;
-    if (Wm && qkvs_per_ < (size_t) NMAX * Wm->L.N) Wm = nullptr;
+    if (Wm && qkvs_per_ < (size_t) verify_capacity() * Wm->L.N) Wm = nullptr;
     int64_t qst = c.conv_dim(), zst = (int64_t) H * SV;
     float * zp = z_.as<float>();
     if (Wm) {
@@ -2685,9 +2685,11 @@ void Qwen35::layer_gdn_n(int il, int nt) {
     if (!(fuse_ && Wa.L.row && Wb.L.row && (fq8 || fbf || ff32) && SV == 128 && c.ssm_conv <= 8))
         throw std::runtime_error("qwen35: forward_n needs the fused GDN head (ROW alpha, beta)");
     const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
-    const int NM = NMAX;
+    const int NM = verify_capacity();
     if (nb) {
-        auto * kb = (ff32 ? k_gdn_head_nb<128, 2, NMAX> : fbf ? k_gdn_head_nb<128, 1, NMAX> : k_gdn_head_nb<128, 0, NMAX>);
+        auto * kb = nt > NMAX
+            ? (ff32 ? k_gdn_head_nb<128, 2, DFLASH_VERIFY_MAX> : fbf ? k_gdn_head_nb<128, 1, DFLASH_VERIFY_MAX> : k_gdn_head_nb<128, 0, DFLASH_VERIFY_MAX>)
+            : (ff32 ? k_gdn_head_nb<128, 2, NMAX> : fbf ? k_gdn_head_nb<128, 1, NMAX> : k_gdn_head_nb<128, 0, NMAX>);
         kb<<<H, 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
             Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, c.conv_dim(), conv_[il].as<float>() + (n_past_ & 1) * half,
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), zp,

@@ -68,7 +68,8 @@ find_package(rocblas REQUIRED)   # prefill GEMM (gemm.hip)
 target_link_libraries(g9core PUBLIC ggml-base ggml llama hip::host roc::rocblas OpenMP::OpenMP_CXX)
 
 # text side (tokenizer, templates, sampler) needs llama-common
-add_library(g9text STATIC src/text/text.cpp src/text/vision.cpp)
+add_library(g9text STATIC src/text/text.cpp src/text/vision.cpp
+    src/models/qwen4-35b-a3b/qwen4_dflash2.cpp)
 target_link_libraries(g9text PUBLIC g9core llama-common mtmd)
 target_include_directories(g9text PUBLIC ${LCPP}/tools/mtmd)
 

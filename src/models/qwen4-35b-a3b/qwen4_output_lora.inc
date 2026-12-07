@@ -5,7 +5,7 @@ struct Qwen4OutputLora {
     float scale;
 };
 
-static std::unique_ptr<Qwen4OutputLora> load_q4_output_lora(const GGUFFile & base, const QwenConfig & config) {
+static std::unique_ptr<Qwen4OutputLora> load_q4_output_lora(const GGUFFile & base, const QwenConfig & config, int verify_rows) {
     const char * path = getenv("G9_OUTPUT_LORA");
     if (!path || !*path) return nullptr;
     if (!config.qwen4 || !base.find("output.weight"))
@@ -38,7 +38,7 @@ static std::unique_ptr<Qwen4OutputLora> load_q4_output_lora(const GGUFFile & bas
     }
     lora->a.alloc(a.nbytes);
     lora->b.alloc(b.nbytes);
-    lora->projected.alloc((size_t) Qwen35::NMAX * lora->rank * sizeof(float));
+    lora->projected.alloc((size_t) verify_rows * lora->rank * sizeof(float));
     G9_CK(hipMemcpy(lora->a.p, adapter.data(a), a.nbytes, hipMemcpyHostToDevice));
     G9_CK(hipMemcpy(lora->b.p, transposed.data(), b.nbytes, hipMemcpyHostToDevice));
     fprintf(stderr, "qwen4: loaded output LoRA %s (rank %d, scale %g)\n", path, lora->rank, lora->scale);

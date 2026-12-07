@@ -4,6 +4,7 @@
 #include "gguf_file.h"
 #include "config.h"
 #include "qwen35.h"
+#include "qwen4_dflash2.h"
 #include "inkling.h"
 #include "text.h"
 #include "fit.h"
@@ -83,6 +84,13 @@ int main(int argc, char ** argv) {
     GGUFFile f;
     f.open(argv[1]);
     ModelConfig mc = load_config(f);
+    DFlash2Options dflash;
+    try {
+        dflash = DFlash2Options::from_env();
+        if (!dflash.path.empty() && (mc.arch != Arch::QWEN35 || !mc.qwen.qwen4 ||
+                    mtp_d || !image.empty() || batch || depth || pp || sp.temp > 0))
+            throw std::runtime_error("DFlash2 needs Qwen4 text, temperature 0, and no --mtp, --image or benchmark mode");
+    } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
     if (mc.arch == Arch::INKLING) {   // Inkling 2 Mini: plain decode only (prompt token by token)
         if (mtp_d || check_n || batch || depth || pp || !image.empty()) {
             fprintf(stderr, "g9-gen: Inkling runs plain decode only (no --mtp, --check-n, --batch, --depth, --pp, --image)\n");
@@ -126,14 +134,21 @@ int main(int argc, char ** argv) {
     }
     if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-gen: unsupported architecture\n"); return 1; }
     if (kv_host) setenv("G9_KV_HOST", "1", 1);   // fit_qwen and the constructor read it
+    std::unique_ptr<Qwen4DFlash2> drafter;
     try {
+        if (!dflash.path.empty() && !check_n) drafter = std::make_unique<Qwen4DFlash2>(dflash, f, n_ctx);
         vram_limit_from_env();
         fit_ctx(fit_qwen(f, mc.qwen, mtp_d > 0, kv_q8, 0, mtp_file), n_ctx, true, batch > 0 ? batch : 1, argv[1]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
     QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8;
+    o.dflash_verify = !dflash.path.empty();
     if (batch > 0) o.n_slots = batch;
     Qwen35 m(f, mc.qwen, o);
     print_vram_use("g9-gen");
+    if (drafter) {
+        try { return q4_dflash2_generate(*drafter, m, tx, toks, n_gen, !chat && !pfile ? prompt : ""); }
+        catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
+    }
     if (!image.empty()) {   // image + text prompt: vision encoder (mtmd, CPU), our prefill_embd, plain decode
         if (mmproj.empty()) { fprintf(stderr, "g9-gen: --image needs --mmproj\n"); return 1; }
         Vision vis(mmproj, tx);
@@ -240,7 +255,7 @@ int main(int argc, char ** argv) {
         m.reset();
         size_t s = 0; int it = 0, bad = 0, cols = 0; double md = 0;
         while (s < toks.size()) {
-            const int n = (int) std::min<size_t>(4, toks.size() - s);
+            const int n = (int) std::min<size_t>(o.dflash_verify ? m.verify_capacity() : 4, toks.size() - s);
             m.forward_n(&toks[s], n);
             G9_CK(hipStreamSynchronize(m.stream()));
             for (int i = 0; i < n; ++i) {

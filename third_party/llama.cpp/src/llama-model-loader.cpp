@@ -1390,6 +1390,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
         ggml_type type = GGML_TYPE_F32;
         const int64_t tid = gguf_find_tensor(metadata, tn.str().c_str());
+        if (arch_name == "dflash" && tid < 0 && (flags & TENSOR_NOT_REQUIRED)) {
+            return nullptr;
+        }
         if (tid != -1) {
             type = gguf_get_tensor_type(metadata, tid);
         }

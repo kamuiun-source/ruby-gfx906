@@ -74,7 +74,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
 
 float * Qwen35::q4_stage(int which, int n) {
     if (!pin_) {
-        pin_cap_ = std::max<int>(NMAX, pm_);
+        pin_cap_ = std::max(verify_capacity(), pm_);
         G9_CK(hipHostMalloc((void **) &pin_, (size_t) 2 * pin_cap_ * c_.n_embd * 4, hipHostMallocDefault));
         G9_CK(hipEventCreateWithFlags(&pin_ev_, hipEventDisableTiming));
         G9_CK(hipEventRecord(pin_ev_, st_));
@@ -251,6 +251,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
     for (int il = 0; il < c.n_layer; ++il) {
         if (il == c.ple_layer) { if (pend) hc_post(nt); pend = nullptr; ple_apply(nt); }
         hc_pre(L(il, "hc_attn_"), hres_.as<float>(), nt, true, pend);
+        if (attention_input_) attention_input_(attention_input_data_, il, pbase, nt, xn_.as<float>(), st_);
         if (c.is_recr[il]) {
             if (mode == 0) layer_gdn(il); else if (mode == 1) layer_gdn_n(il, nt); else layer_gdn_pf(il, nt);
         } else {
@@ -285,7 +286,13 @@ const float * Qwen35::q4_decode(int token, const float * embd, const int * pos4i
 void Qwen35::q4_forward_n(const int32_t * toks, int n) {
     const QwenConfig & c = c_;
     const int E = c.n_embd;
-    if (n < 1 || n > NMAX) throw std::runtime_error("qwen4: forward_n 1..NMAX tokens");
+    if (n < 1 || n > verify_capacity()) throw std::runtime_error("qwen4: invalid verification batch size");
+    struct VerifyColumns {
+        int & current;
+        int previous;
+        ~VerifyColumns() { current = previous; }
+    } columns{mv_cols_, mv_cols_};
+    mv_cols_ = std::max(mv_cols_, n);
     if (n_past_ + n > o_.n_ctx) throw std::runtime_error("qwen4: context full");
     for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E);
     q4_embed(hrow_.data(), n);
