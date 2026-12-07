@@ -63,3 +63,47 @@ six prompts for each speculative mode.
 
 DFlash2 widths 3 and 5 improved code editing over MTP width 2 by
 13.2% and 8.7%, respectively. MTP width 2 led the six-prompt mean.
+
+## Six-token BF16 HyperConnections fusion
+
+Set `G9_HC_BF16_FUSE_NT6=1` before startup to use the fused BF16
+HyperConnections mixer for six-row verification. This flag defaults
+to off and requires `G9_HC_BF16_FUSE=1`. For Docker, pass both settings
+with `-e` before the image name. Use `G9_DFLASH2_DEPTH=5` to request
+the six-row batch. Short final batches use the existing paths.
+
+The fused down and up projections each share weight loads across all
+six token rows. The reduction order, FP32 accumulators, and Q8_1 output
+quantization follow the existing BF16 mixer. The regular layout and
+wave-count guards also apply to this path.
+
+### MI50 six-token BF16 fusion A/B
+
+With the same Soya MXFP4 and Q8_0 drafter, DFlash2 width 5, and a
+131,072-token context with F16 KV, the server ran the six English
+prompts above. The four model sessions ran in off/on/on/off order,
+each with two warm-up requests followed by all six measured prompts.
+Existing MXFP4 and BF16 flags stayed on. Each measurement generated
+256 tokens and reused zero prompt tokens.
+
+| Prompt | Off (tok/s) | On (tok/s) |
+| --- | ---: | ---: |
+| Math | 111.58 | 123.59 |
+| Code generation | 112.20 | 124.23 |
+| List | 77.27 | 86.23 |
+| Prose | 72.88 | 80.99 |
+| Code editing | 164.65 | 182.63 |
+| Reference retrieval | 130.64 | 142.85 |
+| Six-prompt arithmetic mean | 111.54 | 123.42 |
+
+Mean throughput improved by 10.7%. Output text, draft counts,
+accepted counts, and the number of cycles matched in all four sessions.
+
+The six-row numerical probe used the same 128 prompt token IDs in
+both arms. Across 170 verification rows including partial commits,
+all 248,320 logits per row matched one-token decode byte for byte with
+the flag off and on. The on arm logged the six-token kernel launch.
+
+A separate marker-only profile measured target verification at
+28.42 ms/cycle off and 24.41 ms/cycle on for code editing.
+For prose it measured 27.15 ms/cycle off and 25.08 ms/cycle on.

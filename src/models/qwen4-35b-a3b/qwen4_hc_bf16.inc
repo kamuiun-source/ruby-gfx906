@@ -96,6 +96,7 @@ __global__ void __launch_bounds__(hc_bf16_up_threads) k_q4_hc_bf16_up_mix(const 
 }
 
 #include "qwen4_hc_bf16_nt3.inc"
+#include "qwen4_hc_bf16_nt6.inc"
 
 // The fixed geometry uses the maximum reference wave count for each shape.
 // Fall back if a tune entry or G9_WAVES lowered it.
@@ -112,7 +113,7 @@ bool Qwen35::q4_hc_bf16(const std::string & p, const DevMat & Wd, const DevMat &
         const char * value = getenv("G9_HC_BF16_FUSE");
         return value && strcmp(value, "1") == 0;
     }();
-    if (!enabled || nt < 1 || nt > 4 || nt > mv_cols_ || c_.n_embd != Q4_E ||
+    if (!enabled || nt < 1 || nt > mv_cols_ || (nt > 4 && !q4_hc_bf16_nt6_enabled(nt)) || c_.n_embd != Q4_E ||
         c_.hc != Q4_HC || c_.hc_rank != Q4_RK) return false;
     const V4Layout & d = Wd.L, & u = Wu.L;
     const int rows = Q4_RK + (inject ? Q4_HC : 0);
@@ -131,6 +132,12 @@ bool Qwen35::q4_hc_bf16(const std::string & p, const DevMat & Wd, const DevMat &
     k_hc_post_norm<256><<<dim3(Q4_HC, nt), 256, 0, st_>>>(
         R, bo, inj, Vv(p + "norm.weight"), normalized, nullptr, Q4_E, c_.eps);
     const dim3 down_grid(d.n_rg, hc_bf16_down_waves);
+    if (nt > 4) {
+        q4_hc_bf16_launch_nt6(Wd, Wu, normalized, partial, rows, inject ? inj : nullptr,
+                              xn_.as<float>(), q8, st_);
+        q8_src_ = xn_.as<float>();
+        return true;
+    }
     switch (nt) {
         case 1: k_q4_hc_bf16_down<1><<<down_grid, 64, 0, st_>>>(Wd.mat(0), d.rg_bytes, normalized, partial, rows); break;
         case 2: k_q4_hc_bf16_down<2><<<down_grid, 64, 0, st_>>>(Wd.mat(0), d.rg_bytes, normalized, partial, rows); break;
