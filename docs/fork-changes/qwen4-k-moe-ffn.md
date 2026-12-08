@@ -47,3 +47,30 @@ Each workload ran three times with greedy decoding and 128 generated
 tokens. The mean improved by 1.8%. Generated text matched byte for byte
 for all nine runs. The 1920 × 1080 image check returned `青い円です。`
 with each setting.
+
+## Q6_K down in six-row DFlash2 verification
+
+The Q6_K down projection in a six-row batch uses the existing
+`G9_QWEN4_K_MOE_FFN=1` setting. Ruby ports the block-at-a-time V4
+load and aligned byte reads from `mv_fast.inc` into the fused down
+kernel. Each GGML block keeps the existing Q6_K dot-product and
+accumulation order. The Q4_K down path, smaller batches, and MTP use
+their existing kernels.
+
+The MI50 A/B used dealignai Q4_K_M with split PLE, both LoRAs
+disabled, Q8_0 DFlash2 at width 5, and a 128K context with F16 KV.
+The numerical probe compared all 248,320 FP32 logits in 170 rows
+against single-token decode and matched bit for bit. In a separate
+512-token trace, 540 full-batch Q6_K down launches fell from
+92.91 to 46.38 ms of total GPU time. Private memory dropped from
+208 to 0 bytes per work item.
+
+| Width-5 decode workload | Before (tok/s) | After (tok/s) |
+| --- | ---: | ---: |
+| English six-prompt mean | 99.79 | 105.08 |
+| Japanese three-prompt mean | 59.84 | 62.64 |
+| 32,769-token input, 128 generated tokens | 97.6 | 101.6 |
+
+The short tests ran once per binary after two warm-up requests.
+The 32K replay ran once per binary. Generated text, verification cycle
+counts, and draft acceptance matched across the two binaries.

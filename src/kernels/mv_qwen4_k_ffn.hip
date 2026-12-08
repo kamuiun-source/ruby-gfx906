@@ -3,6 +3,8 @@
 #include "mv_qwen4_k_ffn.h"
 #include "mv_qwen4_ssm_lora.h"
 
+#include <utility>
+
 namespace g9 {
 namespace {
 
@@ -99,7 +101,9 @@ __global__ void __launch_bounds__(512) fused_gate_up(const uint8_t * gate, const
     }
 }
 
-template <ggml_type T>
+#include "mv_qwen4_k_down_v4.inc"
+
+template <ggml_type T, bool V4BlockLoads = false>
 __global__ void __launch_bounds__(512) fused_down_sum(const uint8_t * down, size_t matrix_bytes,
         size_t group_bytes, const int * ids, const float * weights, const float * shared_gate,
         const block_q8_1 * hidden, const uint8_t * shared_down, size_t shared_bytes,
@@ -112,7 +116,8 @@ __global__ void __launch_bounds__(512) fused_down_sum(const uint8_t * down, size
     float acc = 0.0f;
     // One wave per expert. Add each reference split-K partial in the same
     // order even when the reference used multiple waves per expert.
-    for (int k = 0; k < waves; ++k)
+    if constexpr (V4BlockLoads) acc = qwen4_q6_down_v4(w, y, lane);
+    else for (int k = 0; k < waves; ++k)
         acc += ordered_partial<T, hidden_width>(w, y, k, waves, lane);
     __shared__ float partial[picks][wave_size];
     __shared__ float shared[wave_size];
@@ -151,6 +156,9 @@ void qwen4_k_down_sum(const DevMat & down, const int * ids, const float * weight
     auto * sy = static_cast<const block_q8_1 *>(shared_hidden);
     if (down.L.type == GGML_TYPE_Q4_K)
         fused_down_sum<GGML_TYPE_Q4_K><<<grid, picks * wave_size, 0, stream>>>(
+            down.d, down.L.mat_bytes, down.L.rg_bytes, ids, weights, shared_gate, y, shared_down.d, shared_down.L.row_bytes, sy, waves, output);
+    else if (nt == 6 && waves == 1)
+        fused_down_sum<GGML_TYPE_Q6_K, true><<<grid, picks * wave_size, 0, stream>>>(
             down.d, down.L.mat_bytes, down.L.rg_bytes, ids, weights, shared_gate, y, shared_down.d, shared_down.L.row_bytes, sy, waves, output);
     else
         fused_down_sum<GGML_TYPE_Q6_K><<<grid, picks * wave_size, 0, stream>>>(
