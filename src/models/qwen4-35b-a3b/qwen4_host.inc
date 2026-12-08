@@ -403,6 +403,8 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     return mtplog_.as<float>();
 }
 
+#include "qwen4_moe_v4_sload.inc"
+
 // qwen4 MoE FFN for nt <= mv_cols_ (decode, forward_n) in 3 launches: router + route (k_q4_router), k_q4_gu (experts +
 // shared gate / up / SwiGLU -> q8_1), k_q4_down (experts + shared down + weighted sum -> t_). G9_MOE_FUSE=0: layer_moe's
 // 9-launch path. False when a tensor's type / layout is not the one the kernels take.
@@ -446,6 +448,8 @@ bool Qwen35::q4_moe(int il, int nt) {
     block_q8_1 * hq = (block_q8_1 *) mhq_.p, * shq = (block_q8_1 *) q8b_.p;
     const block_q8_1 * y8 = (const block_q8_1 *) q8_.p;
     float * out = t_.as<float>();
+    if (try_q4_moe_v4_sload(nt, o_.dflash_verify, tg, td, Wg, Wu, Wd, Sg, Su, Sd,
+            ids, wts, sg, y8, hq, shq, out, st_)) return true;
 #define Q4_GU(TG_, TS_) k_q4_gu<TG_, TS_><<<dim3(F / 64, nz + nt), 512, 0, st_>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, K,         y8, Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, F, hq, shq)
 #define Q4_DN(TD_, TS_) k_q4_down<TD_, TS_><<<dim3(E / 64, nt), 64 * (K + 1), 0, st_>>>(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg,         K, F, hq, Sd.mat(0), Sd.L.rg_bytes, shq, out)
     const bool s8 = ts == GGML_TYPE_Q8_0;

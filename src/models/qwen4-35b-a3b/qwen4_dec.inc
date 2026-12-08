@@ -35,7 +35,8 @@ static __device__ __forceinline__ float q8_h2f(uint32_t h) { __half_raw r; r.x =
 
 // one superblock (2 q8_0 blocks) . 2 q8_1 blocks (yb: 9 ints a block, ds then 32 qs), accumulated into acc in the
 // fast kernel's order (per 8 values: sumi of 2 dot4, then acc += dw dy sumi)
-static __device__ __forceinline__ void q8v4_dot(const uint32_t (&w)[17], const int * __restrict__ yb, float & acc) {
+template <typename Word>
+static __device__ __forceinline__ void q8v4_dot(const uint32_t (&w)[17], const Word * __restrict__ yb, float & acc) {
     {
         const float dw = q8_h2f(w[0] & 0xFFFFu), dy = q8_h2f((uint32_t) yb[0] & 0xFFFFu);
 #pragma unroll
@@ -231,8 +232,8 @@ template <> struct Q4K<GGML_TYPE_Q5_K> { static constexpr int W = 44, G = 1; };
 template <> struct Q4K<GGML_TYPE_Q6_K> { static constexpr int W = 105, G = 2; };
 
 // Q4_K / Q5_K (ggml dequant: d sc q - dmin m; q5 = low nibble | qh bit ib << 4): d sum_ib d8 sc dot - dmin sum_ib d8 m ysum
-template <ggml_type T, int W, int BO>
-static __device__ __forceinline__ float q4k_blk(const uint32_t (&w)[W], const int * __restrict__ yb, const int * __restrict__ ysum) {
+template <ggml_type T, int W, int BO, typename Word>
+static __device__ __forceinline__ float q4k_blk(const uint32_t (&w)[W], const Word * __restrict__ yb, const int * __restrict__ ysum) {
     constexpr bool q5 = T == GGML_TYPE_Q5_K;
     constexpr int QS = BO + (q5 ? 48 : 16), SC = BO + 4;
     const float d = q8_h2f(q4rd16(w, BO)), dmin = q8_h2f(q4rd16(w, BO + 2));
@@ -315,11 +316,13 @@ static __device__ __forceinline__ void q4_yload(const block_q8_1 * __restrict__ 
     __syncthreads();
 }
 
+#include "qwen4_moe_v4_sload_device.inc"
+
 // gate + up + SwiGLU -> q8_1, experts and the shared expert in one launch. Grid (F / 64, nz + nt), block 512 (8 waves).
 // Row z < nz: expert ids[z] of token z / K (TG: the gate / up type, K-quant), else the shared expert (Q8_0) of token
 // z - nz. h = silu(g) u (k_swiglu_q8's formula) -> hq row z (F / 32 blocks) or shq row t.
 // TS: the shared expert's type, Q8_0 (v4 Q8_0, 4 superblocks a wave) or a K-quant (blk.40's Q5_K: one a wave).
-template <ggml_type TG, ggml_type TS>
+template <ggml_type TG, ggml_type TS, bool Scalar = false>
 __global__ void __launch_bounds__(512) k_q4_gu(const uint8_t * __restrict__ Wg, const uint8_t * __restrict__ Wu, size_t mat_bytes, size_t rg_bytes,
         const int * __restrict__ ids, int nz, int K, const block_q8_1 * __restrict__ y, const uint8_t * __restrict__ Sg, const uint8_t * __restrict__ Su,
         size_t srg_bytes, int F, block_q8_1 * __restrict__ hq, block_q8_1 * __restrict__ shq) {
@@ -328,14 +331,22 @@ __global__ void __launch_bounds__(512) k_q4_gu(const uint8_t * __restrict__ Wg, 
     const int z = blockIdx.y, tid = threadIdx.x, wave = tid / 64, lane = tid % 64;
     const bool shx = z >= nz;
     const int t = shx ? z - nz : z / K;
-    q4_yload(y + (int64_t) t * (Q4_E / 32), Q4_E / 32, yi, ysum, ys16);
+    const auto * input = y + (int64_t) t * (Q4_E / 32);
+    if (!Scalar || !shx) q4_yload(input, Q4_E / 32, yi, ysum, ys16);
     float ag = 0.0f, au = 0.0f;
     if (!shx) {
         constexpr int G = Q4K<TG>::G, W = Q4K<TG>::W, NSB = Q4_E / (256 * G);
         const size_t off = (size_t) ids[z] * mat_bytes + (size_t) blockIdx.x * rg_bytes;
         for (int sb = wave; sb < NSB; sb += 8) {
-            kq_sb<TG>(Wg + off + (size_t) sb * W * 256, lane, yi + sb * 8 * G * 9, ysum + sb * 8 * G, ys16 + sb * 16 * G, ag);
-            kq_sb<TG>(Wu + off + (size_t) sb * W * 256, lane, yi + sb * 8 * G * 9, ysum + sb * 8 * G, ys16 + sb * 16 * G, au);
+            if constexpr (Scalar && TG == GGML_TYPE_Q5_K) {
+                const int part = __builtin_amdgcn_readfirstlane(sb);
+                const auto * act = q4_moe_scalar_input(input + part * 8);
+                q5k_sb_scalar(Wg + off + (size_t) sb * W * 256, lane, act, ysum + sb * 8, ag);
+                q5k_sb_scalar(Wu + off + (size_t) sb * W * 256, lane, act, ysum + sb * 8, au);
+            } else {
+                kq_sb<TG>(Wg + off + (size_t) sb * W * 256, lane, yi + sb * 8 * G * 9, ysum + sb * 8 * G, ys16 + sb * 16 * G, ag);
+                kq_sb<TG>(Wu + off + (size_t) sb * W * 256, lane, yi + sb * 8 * G * 9, ysum + sb * 8 * G, ys16 + sb * 16 * G, au);
+            }
         }
     } else if constexpr (TS != GGML_TYPE_Q8_0) {
         constexpr int G = Q4K<TS>::G, W = Q4K<TS>::W, NSB = Q4_E / (256 * G);
@@ -349,9 +360,11 @@ __global__ void __launch_bounds__(512) k_q4_gu(const uint8_t * __restrict__ Wg, 
         for (int sb = wave; sb < Q4_E / 64; sb += 8) {
             uint32_t wv[17];
             q8v4_load(Sg + off + (size_t) sb * 17 * 256, lane, wv);
-            q8v4_dot(wv, yi + sb * 2 * 9, ag);
+            if constexpr (Scalar) q8v4_dot(wv, q4_moe_scalar_input(input + 2 * __builtin_amdgcn_readfirstlane(sb)), ag);
+            else q8v4_dot(wv, yi + sb * 2 * 9, ag);
             q8v4_load(Su + off + (size_t) sb * 17 * 256, lane, wv);
-            q8v4_dot(wv, yi + sb * 2 * 9, au);
+            if constexpr (Scalar) q8v4_dot(wv, q4_moe_scalar_input(input + 2 * __builtin_amdgcn_readfirstlane(sb)), au);
+            else q8v4_dot(wv, yi + sb * 2 * 9, au);
         }
     }
     rg[wave][lane] = ag; ru[wave][lane] = au;
@@ -366,7 +379,7 @@ __global__ void __launch_bounds__(512) k_q4_gu(const uint8_t * __restrict__ Wg, 
 
 // down of the K experts and the shared expert + the weighted sum (k_moe_out's math). Grid (E / 64, nt), block 64 (K + 1):
 // wave k < K expert ids[t K + k] (TD: Q5_K / Q6_K), wave K the shared expert (Q8_0); out[t] = sum_k w dn_k + sh sg[t].
-template <ggml_type TD, ggml_type TS>
+template <ggml_type TD, ggml_type TS, bool Scalar = false>
 __global__ void __launch_bounds__(576) k_q4_down(const uint8_t * __restrict__ Wd, size_t mat_bytes, size_t rg_bytes, const int * __restrict__ ids,
         const float * __restrict__ wts, const float * __restrict__ sg, int K, int F, const block_q8_1 * __restrict__ hq, const uint8_t * __restrict__ Sd,
         size_t srg_bytes, const block_q8_1 * __restrict__ shq, float * __restrict__ out) {
@@ -395,8 +408,15 @@ __global__ void __launch_bounds__(576) k_q4_down(const uint8_t * __restrict__ Wd
         constexpr int G = Q4K<TD>::G, W = Q4K<TD>::W, NSB = 512 / (256 * G);
         const uint8_t * base = Wd + (size_t) ids[t * K + k] * mat_bytes + (size_t) blockIdx.x * rg_bytes;
 #pragma unroll
-        for (int sb = 0; sb < NSB; ++sb)
-            kq_sb<TD>(base + (size_t) sb * W * 256, lane, yb + sb * 8 * G * 9, ysum + k * NB + sb * 8 * G, ys16 + 2 * k * NB + sb * 16 * G, a);
+        for (int sb = 0; sb < NSB; ++sb) {
+            if constexpr (Scalar && TD == GGML_TYPE_Q5_K) {
+                const int slot = __builtin_amdgcn_readfirstlane(k);
+                const auto * act = q4_moe_scalar_input(hq + (int64_t(t) * K + slot) * NB + sb * 8);
+                q5k_sb_scalar(base + (size_t) sb * W * 256, lane, act, ysum + k * NB + sb * 8, a);
+            } else {
+                kq_sb<TD>(base + (size_t) sb * W * 256, lane, yb + sb * 8 * G * 9, ysum + k * NB + sb * 8 * G, ys16 + 2 * k * NB + sb * 16 * G, a);
+            }
+        }
     } else if constexpr (TS != GGML_TYPE_Q8_0) {
         constexpr int G = Q4K<TS>::G, W = Q4K<TS>::W, NSB = 512 / (256 * G);
         const uint8_t * base = Sd + (size_t) blockIdx.x * srg_bytes;
@@ -409,7 +429,8 @@ __global__ void __launch_bounds__(576) k_q4_down(const uint8_t * __restrict__ Wd
         for (int sb = 0; sb < 512 / 64; ++sb) {
             uint32_t wv[17];
             q8v4_load(base + (size_t) sb * 17 * 256, lane, wv);
-            q8v4_dot(wv, yb + sb * 2 * 9, a);
+            if constexpr (Scalar) q8v4_dot(wv, q4_moe_scalar_input(shq + int64_t(t) * NB + sb * 2), a);
+            else q8v4_dot(wv, yb + sb * 2 * 9, a);
         }
     }
     dn[k][lane] = a;

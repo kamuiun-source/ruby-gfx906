@@ -143,3 +143,34 @@ In a separate GPU trace with HIP graph replay disabled, the Q4_K
 down/sum kernels decreased from 1.30 to 1.18 ms per DFlash2 cycle,
 including the fallback for batches under six rows. The Q6_K down/sum
 kernels took 1.68 ms per cycle in both arms.
+
+## V4 scalar loads for Enpitsu-JA at DFlash2 width 3
+
+Set `G9_QWEN4_K_MOE_V4_SLOAD=1` before startup, or pass
+`-e G9_QWEN4_K_MOE_V4_SLOAD=1` before the Docker image name. It
+defaults to off. It applies to four-row DFlash2 verification batches
+accepted by Ruby's existing V4 FFN fusion with a Q8_0 shared expert.
+That fusion is enabled by default and respects `G9_MOE_FUSE=0`.
+The ROW FFN flag is independent.
+
+The fused gate/up and down kernels use the existing V4 wave-uniform
+loads for the routed Q5_K projections and the shared Q8_0 projections.
+They retain the original K-quant integer sums, split-K partition,
+SwiGLU quantization, and weighted expert reduction.
+
+On one MI50, the same three Japanese prompts were measured with
+Enpitsu-JA UD-Q4_K_XL, DFlash2 width 3, both LoRAs disabled,
+128K configured context, F16 KV, and the FP16 projector loaded.
+The order was off/on/on/off with two warm-up requests per session.
+
+| Prompt | Off (tok/s) | On (tok/s) |
+| --- | ---: | ---: |
+| Short story | 74.97 | 76.29 |
+| Instructions | 90.32 | 91.55 |
+| Python | 141.49 | 142.84 |
+| Total tokens divided by total decode time | 87.32 | 88.65 |
+
+The text, verification cycles, and draft acceptance matched. The
+separate fixed-input probe compared all 248,320 FP32 logits in 361
+draft rows and 361 target rows, including 87 four-row batches.
+Both sets of logits matched bit for bit.
