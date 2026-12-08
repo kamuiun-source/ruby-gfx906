@@ -1,15 +1,18 @@
+static bool q4_ssm_out_default_v4(const V4Layout & layout) {
+    return layout.type == GGML_TYPE_Q4_K && !layout.row && !layout.rem && layout.n_mat == 1 &&
+           layout.K == 4096 && layout.N == 2048 && layout.n_rg == 32 && layout.nsb_full == 16 &&
+           tune_get(TUNE_MV_S, layout.type, layout.N, layout.K) <= 0;
+}
+
 bool Qwen35::q4_try_ssm_out_lora(int layer, const DevMat & base, int rows) {
     static const bool enabled = [] {
         const char * value = getenv("G9_ATTENTION_LORA_SSM_OUT_FUSE");
         return value && strcmp(value, "1") == 0 &&
                !getenv("G9_WAVES") && !getenv("G9_V4_NT1") && !getenv("G9_V4_SPILL");
     }();
-    const auto & layout = base.L;
     const int max_rows = o_.dflash_verify ? verify_capacity() : 3;
     if (!enabled || !q4_attention_lora_ || rows < 1 || rows > max_rows || rows > mv_cols_ ||
-        layout.type != GGML_TYPE_Q4_K || layout.row || layout.rem || layout.n_mat != 1 ||
-        layout.K != 4096 || layout.N != 2048 || layout.n_rg != 32 || layout.nsb_full != 16 ||
-        tune_get(TUNE_MV_S, layout.type, layout.N, layout.K) > 0) return false;
+        !q4_ssm_out_default_v4(base.L)) return false;
 
     const auto & lora = *q4_attention_lora_;
     if (lora.rank != 16) return false;
@@ -25,3 +28,5 @@ bool Qwen35::q4_try_ssm_out_lora(int layer, const DevMat & base, int rows) {
                       lora.scale, t_.as<float>(), rows, st_);
     return true;
 }
+
+#include "qwen4_ssm_out_nt6.inc"

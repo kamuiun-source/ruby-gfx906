@@ -2704,7 +2704,7 @@ void Qwen35::layer_gdn_n(int il, int nt) {
         Hk, H, c.eps, 1.0f / sqrtf((float) SV), nullptr);
     }
     const DevMat & Wo = M(L(il, "ssm_out.weight"));
-    if (!q4_try_ssm_out_lora(il, Wo, nt)) {
+    if (!q4_try_ssm_out_nt6(Wo, nt) && !q4_try_ssm_out_lora(il, Wo, nt)) {
         mv_q8(Wo, 0, q8b_.p, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, nt, st_);
         q4_add_attention_lora(L(il, "ssm_out.weight"), gn_.as<float>(), t_.as<float>(), nt, Wo.L.N);
     }

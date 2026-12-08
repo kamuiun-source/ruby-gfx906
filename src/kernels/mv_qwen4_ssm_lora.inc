@@ -6,7 +6,8 @@ constexpr int ssm_width = 4096;
 constexpr int ssm_waves = 8;
 constexpr int ssm_rank = 16;
 
-__global__ void __launch_bounds__(512) k_qwen4_ssm_out_lora(
+template <bool ApplyLora>
+__global__ void __launch_bounds__(512) k_qwen4_ssm_out(
         const uint8_t * __restrict__ base, size_t group_bytes,
         const block_q8_1 * __restrict__ input, const float * __restrict__ b,
         const float * __restrict__ projected, float scale, float * __restrict__ output) {
@@ -16,7 +17,7 @@ __global__ void __launch_bounds__(512) k_qwen4_ssm_out_lora(
     const int row = blockIdx.x * wave_size + lane;
 
     float delta = 0.0f;
-    if (wave == 0) {
+    if constexpr (ApplyLora) if (wave == 0) {
 #pragma unroll
         for (int i = 0; i < ssm_rank; ++i)
             delta = fmaf(b[i * width + row], projected[token * ssm_rank + i], delta);
@@ -30,7 +31,8 @@ __global__ void __launch_bounds__(512) k_qwen4_ssm_out_lora(
 
     float sum = 0.0f;
     for (int w = 0; w < ssm_waves; ++w) sum += partial[w][lane];
-    output[token * width + row] = fmaf(scale, delta, sum);
+    if constexpr (ApplyLora) sum = fmaf(scale, delta, sum);
+    output[token * width + row] = sum;
 }
 
 } // namespace
@@ -40,6 +42,11 @@ void qwen4_ssm_out_lora(const DevMat & base, const void * input, const float * b
                        int rows, hipStream_t stream) {
     // Each workgroup keeps the original split-K order. A single grid
     // handles all tokens without the register pressure of a wider dot.
-    k_qwen4_ssm_out_lora<<<dim3(width / wave_size, rows), ssm_waves * wave_size, 0, stream>>>(
+    k_qwen4_ssm_out<true><<<dim3(width / wave_size, rows), ssm_waves * wave_size, 0, stream>>>(
         base.d, base.L.rg_bytes, static_cast<const block_q8_1 *>(input), b, projected, scale, out);
+}
+
+void qwen4_ssm_out_base(const DevMat & base, const void * input, float * out, int rows, hipStream_t stream) {
+    k_qwen4_ssm_out<false><<<dim3(width / wave_size, rows), ssm_waves * wave_size, 0, stream>>>(
+        base.d, base.L.rg_bytes, static_cast<const block_q8_1 *>(input), nullptr, nullptr, 0.0f, out);
 }

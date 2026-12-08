@@ -205,3 +205,29 @@ The DeltaNet output projection and its adapter used 3,840 kernel
 launches and 71.93 ms of GPU time off, and 1,560 launches and 43.41 ms on.
 The trace also confirmed the QKV/Z LoRA, Q/K/V LoRA, BF16 mixer, and
 Q4_K MoE router and FFN dispatches on the six-row verification path.
+
+### Base `ssm_out` in six-row DFlash2 verification
+
+Set `G9_QWEN4_SSM_OUT_NT6=1` before startup, or pass
+`-e G9_QWEN4_SSM_OUT_NT6=1` before the Docker image name. The flag
+defaults to off. It selects the existing Q4_K V4 `ssm_out` kernel
+with its LoRA addition omitted when the attention LoRA is absent and
+DFlash2 verifies six rows. The normal matvec is still available for
+other layouts, smaller batches or custom matvec tuning.
+
+The MI50 A/B used the same executable and the dealignai Q4_K_M
+split-PLE model with both adapters disabled, DFlash2 width 5, 128K
+context, and F16 KV. The on and off probes matched single-token
+decode bit for bit across all 248,320 FP32 logits on 170 rows per
+arm. A 512-input-token ROCm trace used 27 verification cycles on
+each side. The base `ssm_out` used 2,430 launches and 56.90 ms of
+GPU time off, and 810 launches and 32.53 ms on.
+
+| Short workload | Off (tok/s) | On (tok/s) |
+| --- | ---: | ---: |
+| Six English prompts, arithmetic mean | 105.46 | 108.10 |
+| Three Japanese prompts, arithmetic mean | 63.26 | 65.11 |
+
+The four sessions ran off/on/on/off, with two warm-up requests each.
+Generated text, output token counts, verification cycles, and draft
+acceptance matched on all nine prompts.
