@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
+#include "ruby-dflash-loader.h"
 
 void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
@@ -36,7 +37,7 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
     const bool has_markov   = ml.get_tensor_meta("markov_w1.weight")       != nullptr;
     const bool has_selector = ml.get_tensor_meta("selector_hidden.weight") != nullptr ||
-        (ml.files.empty() && gguf_find_tensor(ml.metadata, "selector_hidden.weight") >= 0);
+                                ruby_dflash_has_virtual_selector(ml);
     const bool has_lilicorr = ml.get_key(LLM_KV_LILICORR_HIDDEN_SIZE, hparams.lilicorr_hidden_size, false);
     if (has_markov) {
         variant = VARIANT_DSPARK;

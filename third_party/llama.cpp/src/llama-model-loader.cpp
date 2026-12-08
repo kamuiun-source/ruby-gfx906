@@ -5,6 +5,7 @@
 #include "gguf.h"
 #include "llama-hparams.h"
 #include "llama.h"
+#include "ruby-dflash-loader.h"
 
 #include <algorithm>
 #include <array>
@@ -1390,7 +1391,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
         ggml_type type = GGML_TYPE_F32;
         const int64_t tid = gguf_find_tensor(metadata, tn.str().c_str());
-        if (arch_name == "dflash" && tid < 0 && (flags & TENSOR_NOT_REQUIRED)) {
+        if (ruby_dflash_skip_missing_tensor(*this, tid, flags)) {
             return nullptr;
         }
         if (tid != -1) {
