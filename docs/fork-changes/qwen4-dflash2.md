@@ -2,7 +2,7 @@
 
 ## Startup settings
 
-Ruby reads two DFlash2-specific environment variables. The minimum
+Ruby reads three DFlash2-specific environment variables. The minimum
 configuration sets `G9_DFLASH2` to the RadixArk Qwen4-35B-A3B DFlash2
 Q8_0 GGUF path. Width 5 verifies up to six rows including the already
 selected token.
@@ -11,6 +11,7 @@ selected token.
 | --- | --- | --- |
 | `G9_DFLASH2` | Unset (disabled) | Drafter GGUF path. An empty value also disables DFlash2. |
 | `G9_DFLASH2_DEPTH` | `5` | Maximum proposed tokens, from `1` to `5`. Read only when a drafter path is set. |
+| `G9_DFLASH2_Q8_HEAD` | Off | Set to `1` to try the gfx906 drafter `output.weight` path. Leave unset for normal use. The MI50 A/B found no clear end-to-end gain and the packed weights need about 515 MiB of additional VRAM. |
 
 The width-5 MI50 profile also used these target-side settings. The
 two six-row kernels dispatch only on eligible six-row batches. Widths
@@ -209,3 +210,90 @@ fastest at **22.79 s**, followed by DFlash2 width 3 at **23.73 s**
 and width 5 at **24.15 s**. These times cover generation after
 prefill. Width 5's code-editing gain lifted its arithmetic mean,
 while its slower list and prose runs increased the total decode time.
+
+## Draft Q8_0 output projection on gfx906
+
+Set `G9_DFLASH2_Q8_HEAD=1` before starting Ruby to use the dedicated
+HIP output projection for the DFlash2 drafter. It defaults to off.
+For Docker, pass `-e G9_DFLASH2_Q8_HEAD=1` before the image name.
+The path uses the Q8_0 `output.weight` tensor of shape 2048 by 248320
+and handles batches of two to six draft rows on gfx906.
+
+At load time Ruby creates an aligned copy with separate quant and
+scale arrays. This uses about 515 MiB of additional device memory.
+The original GGML tensor supplies unsupported dispatches and the
+fallback if the packed copy cannot be allocated. The specialized
+path uses the reference Q8_1 quantizer and keeps the GCN MMVQ lane
+mapping, accumulation, and reduction order.
+
+### MI50 draft output projection A/B
+
+The same Soya MXFP4 target, Q8_0 drafter, 128K F16 KV, and six English
+prompts were used with both six-token target optimizations enabled.
+There were 256 generated tokens per request and two warm-ups per
+session. Width 3 ran three sessions per arm after a slow code-editing
+sample in the first off session prompted a repeat. Width 5 ran two
+sessions per arm. Prompt reuse was zero and generated text, verification
+cycle counts, and draft acceptance matched.
+
+| DFlash2 width | Off six-prompt session mean, median (tok/s) | On six-prompt session mean, median (tok/s) |
+| --- | ---: | ---: |
+| 3 | 134.62 | 135.27 |
+| 5 | 137.58 | 137.60 |
+
+The width-3 session means with the flag off were 130.77, 134.62 and
+137.10 tok/s. With it on they were 135.58, 135.01 and 135.27 tok/s.
+The end-to-end difference was within run-to-run variation.
+
+A separate code-editing ROCm trace with HIP graphs disabled attributed
+GPU time to the output projection. The median fell from 0.924 to
+0.862 ms at width 3 and rose from 1.194 to 1.216 ms at width 5. The
+six-row kernel showed no measured speedup in this trace.
+
+The numerical probe compared all 248,320 FP32 logits per row for both
+the draft projection and target verification. All 126 rows at width 3
+and 149 rows at width 5 matched bit for bit with the flag off and on.
+The selector stored the same candidates and transition scores in
+different index orders. Reordering the candidate and predecessor axes
+by token ID gave bit-identical selector data.
+
+## Draft Q6_K output projection on gfx906
+
+Set `G9_DFLASH2_Q6_HEAD=1` before startup, or pass
+`-e G9_DFLASH2_Q6_HEAD=1` before the Docker image name. It defaults
+to off, requires the DFlash2 drafter, and only affects the six-row
+gfx906 dispatch for a Q6_K `output.weight` with shape 2048 by 248320.
+Unsupported batches and devices use their usual GGML dispatch.
+The path uses the Q6_K head supplied by the target GGUF when the
+drafter omits its own head.
+
+The load hook makes an aligned copy of the native Q6_K weight blocks.
+The copy adds 409.22 MiB of device allocation. Allocation failure
+falls back to ordinary MMVQ. Each wave uses the reference MMVQ
+lane mapping, quantizer, block dot, and reduction order.
+
+The MI50 A/B used the dealignai Q4_K_M target, split PLE, Q8_0
+drafter, DFlash2 width 5, both LoRAs disabled, and 128K configured
+context with F16 KV. The target-side gate/up and down scalar loads
+were enabled in both arms. The same three short Japanese prompts
+were measured in off/on/on/off order with two warm-up requests
+per session and zero reused prompt tokens.
+
+| Japanese prompt | Off (tok/s) | On (tok/s) |
+| --- | ---: | ---: |
+| Short story | 50.87 | 51.23 |
+| Instructions | 55.90 | 56.23 |
+| Python | 97.87 | 98.61 |
+| Total tokens divided by total decode time | 57.44 | 57.82 |
+
+Generated text, verification cycles, and accepted tokens matched.
+A separate probe used the same prompts with up to 64 generated
+tokens each. All 248,320 FP32 logits per row matched bit for bit
+across 574 draft rows and 574 target rows, including 93 six-row
+batches. Selector data matched after ordering candidates and
+predecessors by token ID.
+
+A separate GPU trace with HIP graph replay disabled confirmed the
+six-row head dispatch. Over 397 launches per arm including warm-ups,
+the mean output projection time decreased from 1.752 to 1.482 ms
+(15.4%). This kernel-only timing excludes the activation quantizer.

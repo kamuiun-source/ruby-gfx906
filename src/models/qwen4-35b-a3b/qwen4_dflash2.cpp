@@ -6,6 +6,11 @@
 #include "qwen35.h"
 #include "text.h"
 
+#if defined(GGML_USE_HIP)
+#include "../../../third_party/llama.cpp/ggml/src/ggml-cuda/ruby-dflash2-q8-head.cuh"
+#include "../../../third_party/llama.cpp/ggml/src/ggml-cuda/ruby-dflash2-q6-head.cuh"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -28,9 +33,16 @@ struct HostFree {
     void operator()(float * buffer) const { (void) hipHostFree(buffer); }
 };
 
+struct DeviceFree {
+    void operator()(void * buffer) const { (void) hipFree(buffer); }
+};
+using PackedHead = std::unique_ptr<void, DeviceFree>;
+
 struct ModelWeights {
     const GGUFFile & draft;
     const GGUFFile & target;
+    PackedHead & head;
+
     static void upload(ggml_tensor * tensor, void * data) {
         const auto & self = *static_cast<const ModelWeights *>(data);
         const char * name = ggml_get_name(tensor);
@@ -45,10 +57,14 @@ struct ModelWeights {
         if (!info || tensor->type != info->type || ggml_nbytes(tensor) != info->nbytes)
             throw std::runtime_error(std::string("DFlash2: invalid tensor ") + name);
         ggml_backend_tensor_set(tensor, file->data(*info), 0, info->nbytes);
+#if defined(GGML_USE_HIP)
+        if (!self.head) self.head.reset(ruby_prepare_dflash2_q8_head(tensor));
+        if (!self.head) self.head.reset(ruby_prepare_dflash2_q6_head(tensor));
+#endif
     }
 };
 
-llama_model * load_drafter(const std::string & path, const GGUFFile & target) {
+llama_model * load_drafter(const std::string & path, const GGUFFile & target, PackedHead & head) {
     GGUFFile draft;
     draft.open(path);
     const auto layers = draft.get_int_arr("dflash.target_layers");
@@ -89,7 +105,7 @@ llama_model * load_drafter(const std::string & path, const GGUFFile & target) {
     ggml_backend_dev_t devices[] = {ggml_backend_dev_by_name(gpu_name.c_str()), nullptr};
     if (!devices[0]) throw std::runtime_error("DFlash2 requires a ROCm ggml backend");
     params.devices = devices;
-    ModelWeights weights{draft, target};
+    ModelWeights weights{draft, target, head};
     return llama_model_init_from_user(metadata.get(), ModelWeights::upload, &weights, params);
 }
 
@@ -110,6 +126,7 @@ DFlash2Options DFlash2Options::from_env() {
 }
 
 struct Qwen4DFlash2::Impl {
+    PackedHead packed_head;
     std::unique_ptr<llama_model, decltype(&llama_model_free)> model{nullptr, llama_model_free};
     std::unique_ptr<llama_context, decltype(&llama_free)> context{nullptr, llama_free};
     std::unique_ptr<float, HostFree> taps;
@@ -147,7 +164,7 @@ struct Qwen4DFlash2::Impl {
 Qwen4DFlash2::Qwen4DFlash2(const DFlash2Options & options, const GGUFFile & target, int n_ctx)
     : impl_(std::make_unique<Impl>()) {
     auto & d = *impl_;
-    d.model.reset(load_drafter(options.path, target));
+    d.model.reset(load_drafter(options.path, target, d.packed_head));
     if (!d.model || llama_model_dflash_variant(d.model.get()) != LLAMA_DFLASH_VARIANT_DFLASH2 ||
         llama_model_n_embd(d.model.get()) != hidden)
         throw std::runtime_error("DFlash2: unable to load Qwen4 drafter");
