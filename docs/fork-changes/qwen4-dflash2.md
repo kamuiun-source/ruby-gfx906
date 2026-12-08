@@ -1,21 +1,52 @@
 # Qwen4 DFlash2
 
-Set `G9_DFLASH2` to the RadixArk Qwen4-35B-A3B DFlash2 Q8_0 GGUF
-path before starting Ruby. The default is off. Set
-`G9_DFLASH2_DEPTH` to the maximum number of proposed tokens, from 1 to
-5. The default is 5. Width 5 verifies up to six rows including the
-already selected token.
+## Startup settings
+
+Ruby reads two DFlash2-specific environment variables. The minimum
+configuration sets `G9_DFLASH2` to the RadixArk Qwen4-35B-A3B DFlash2
+Q8_0 GGUF path. Width 5 verifies up to six rows including the already
+selected token.
+
+| DFlash2 environment variable | Default | Effect |
+| --- | --- | --- |
+| `G9_DFLASH2` | Unset (disabled) | Drafter GGUF path. An empty value also disables DFlash2. |
+| `G9_DFLASH2_DEPTH` | `5` | Maximum proposed tokens, from `1` to `5`. Read only when a drafter path is set. |
+
+The width-5 MI50 profile also used these target-side settings. The
+two six-row kernels dispatch only on eligible six-row batches. Widths
+1 through 4 never reach that batch size during DFlash2 verification.
+
+| Target-side environment variable | Default | Effect |
+| --- | --- | --- |
+| `G9_HC_BF16_FUSE` | Off | Enables eligible BF16 HyperConnections fusion and is required by the six-row BF16 setting. |
+| `G9_HC_BF16_FUSE_NT6` | Off | Set to `1` with `G9_HC_BF16_FUSE=1` to enable six-row BF16 weight sharing. |
+| `G9_Q8_0_MV_NT6` | Off | Set to `1` to enable six-row V4 Q8_0 weight sharing. |
+
+For diagnostics, `G9_HC_BF16_FUSE_LOG=1` adds BF16 dispatch logging,
+and `g9-gen --check-n` runs the verification probe described below.
+`GGML_HIP` is the build option for the required ggml backend.
+
+Minimal server or CLI launch at the default width:
 
 ```sh
-G9_DFLASH2="$draft" G9_DFLASH2_DEPTH=5 \
+G9_DFLASH2="$draft" \
   build/bin/g9-server "$target" --ctx 131072 --kv f16 --no-think
 
-G9_DFLASH2="$draft" G9_DFLASH2_DEPTH=5 \
+G9_DFLASH2="$draft" \
   build/bin/g9-gen "$target" --chat --no-think --temp 0 -p "$prompt" -n 256
 ```
 
-In Docker, pass both variables with `-e` before the image and mount the
-draft GGUF. Keep existing target settings such as `G9_PLE` for split
+For the measured width-5 profile, add the target-side settings to the
+existing target configuration:
+
+```sh
+G9_DFLASH2="$draft" G9_DFLASH2_DEPTH=5 \
+  G9_HC_BF16_FUSE=1 G9_HC_BF16_FUSE_NT6=1 G9_Q8_0_MV_NT6=1 \
+  build/bin/g9-server "$target" --ctx 131072 --kv f16 --no-think
+```
+
+In Docker, pass each selected variable with `-e` before the image and
+mount the draft GGUF. Keep existing target settings such as `G9_PLE` for split
 models. DFlash2 requires the HIP ggml backend and runs with one server
 slot. Omit `--mtp`. On the server, temperature-zero text requests use
 DFlash2. Requests with images or positive temperature use plain decode.
