@@ -7,6 +7,53 @@ Set `G9_MXFP4_GATE_UP=1` before starting Ruby or pass
 variable to `0` or leave it unset to use the original gate/up kernel.
 `G9_MXFP4_GATE_UP_LOG=1` logs the first specialized launch.
 
+`G9_MXFP4_GATE_UP_SHARE=1` enables an experimental weight-sharing path
+for V4 MXFP4 gate/up batches with 16–64 routed slots. Set it at startup
+together with `G9_MXFP4_GATE_UP=1`. The default is off. Pass both settings
+with `-e` before the Docker image name.
+
+The kernel pairs routed slots in slot order when they select the same
+expert. Each pair reads the expert weights once per projection, while
+each token keeps its original input, output slot, and dot-product and
+split-K reduction order. An unpaired slot uses the existing arithmetic.
+
+### DFlash2 verification on MI50
+
+The test used the Soya Qwen4-35B-A3B MXFP4 split-PLE target, the RadixArk
+Q8_0 drafter, 128K context and F16 KV. Both six-row target optimizations
+were enabled for all runs. In the 32K replay, repeated expert IDs formed
+13,379 pairs from 55,040 routed slots at width 3 and 20,097 pairs from
+69,120 slots at width 5. A pair saves one slot's weight loads in
+each of the gate and up projections.
+
+For each width, the on and off arms matched one-token decode bit for
+bit across all 248,320 FP32 logits in 170 rows, including partial
+commits. A single server session per arm ran two warm-ups and the same
+six English prompts, each generating 256 tokens. The output text also
+matched ordinary decode on all six prompts.
+
+| DFlash2 width | Six-prompt mean off (tok/s) | Six-prompt mean on (tok/s) |
+| --- | ---: | ---: |
+| 3 | 134.73 | 134.62 |
+| 5 | 137.64 | 139.81 |
+
+The separate 32K CLI replay used 32,769 input tokens, 128 generated
+tokens, and a prefill chunk of 2,048. Generated text, verification
+cycles and accepted token counts matched across flag settings.
+
+| DFlash2 width | 32K decode off (tok/s) | 32K decode on (tok/s) |
+| --- | ---: | ---: |
+| 3 | 113.2 | 114.4 |
+| 5 | 116.9 | 120.3 |
+
+Width 5 improved by 1.6% on the six-prompt mean and 2.9% on the 32K
+replay. Width 3 was effectively flat across the two workloads. The
+flag remains off by default.
+
+In the separate width-5 ROCm trace, gate/up GPU time dropped from
+2.943 ms per verification cycle in the original 32K trace to 2.542 ms
+with the shared kernel, a 13.6% reduction. Both traces ran 37 cycles.
+
 The specialized kernel reads MXFP4 v4 superblocks in aligned words and
 extracts the packed codes in registers. It preserves the two scaled partial
 dot products per FP4 block and the original split-K reduction order. The

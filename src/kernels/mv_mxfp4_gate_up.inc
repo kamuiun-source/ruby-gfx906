@@ -1,3 +1,5 @@
+#include "mv_mxfp4_gate_up_share.inc"
+
 // Opt-in grouped gate/up matvec for full MXFP4 v4 superblocks.
 __global__ void __launch_bounds__(512)
 k_mv_mxfp4_gate_up(const uint8_t * __restrict__ gate, const uint8_t * __restrict__ up,
@@ -20,6 +22,7 @@ static bool mxfp4_gate_up(const DevMat & A, const DevMat & B, const int * ids, i
     }();
     const V4Layout & L = A.L;
     if (!enabled || g_generic || L.type != GGML_TYPE_MXFP4 || L.rem != 0 || B.L.rem != 0) return false;
+    if (try_mxfp4_gate_up_share(A, B, ids, nz, y, ys, oa, ob, os, waves, stream)) return true;
     const dim3 grid(unsigned(L.n_rg), 1, unsigned(2 * nz));
     k_mv_mxfp4_gate_up<<<grid, 64 * waves, 64 * waves * sizeof(float), stream>>>(
         A.d, B.d, L.mat_bytes, ids, nz, y, ys, oa, ob, os, int(L.N), int(L.nsb_full), L.rg_bytes);
