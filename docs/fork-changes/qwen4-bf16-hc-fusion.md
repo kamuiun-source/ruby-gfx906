@@ -123,3 +123,40 @@ decoding, seed 12345, and 128 generated tokens. The combined change
 improved the mean by 15.3%. All nine corresponding text outputs,
 MTP cycle counts, and draft acceptance summaries matched. The image
 request also returned the same answer in both conditions.
+
+## Four- and five-row DFlash2 verification
+
+`G9_HC_BF16_FUSE=1` also selects the existing shared-weight up/mix
+kernel for four- and five-row DFlash2 verification batches. The
+five-row path uses the same fused down projection as the existing
+six-row path. `G9_HC_BF16_FUSE_NT6=1` continues to control full
+six-row batches. There is no additional startup switch.
+
+On MI50, the Q4_K_M split-PLE target ran a Q8_0 drafter with both
+HanaLLM and LPFchan, 128K context, and F16 KV. A width-3 A/B kept
+the flags identical and changed only the binary. The short workloads
+ran once per binary, after two warm-up requests. The 32K test used
+32,769 input tokens and generated 128 tokens per binary.
+
+| Width 3 decode workload | Before (tok/s) | After (tok/s) |
+| --- | ---: | ---: |
+| English six-prompt mean | 103.00 | 106.47 |
+| Japanese three-prompt mean | 68.33 | 70.32 |
+| 32K input | 95.7 | 98.3 |
+
+The 32K outputs matched byte for byte, with 44 verification cycles
+and a 65.1% acceptance rate in both runs.
+
+In a separate 512-token trace, the width-4 HyperConnections kernels
+used 8.757 ms per verification cycle before the port and 5.323 ms
+after it. The trace confirmed shared up/mix launches at both widths.
+
+With both LoRAs disabled, the same width-3 comparison measured
+104.94 to 108.04 tok/s for the English six-prompt mean, 72.55 to
+75.46 tok/s for the Japanese three-prompt mean, and 108.4 to
+107.6 tok/s for 32K decode. The 32K output, 40 verification cycles,
+and 72.5% draft acceptance were identical.
+
+The numerical probe matched single-token decode bit for bit across
+the full 248,320-token vocabulary at widths 3, 4, and 5. It checked
+170, 181, and 170 rows respectively, including partial commits.

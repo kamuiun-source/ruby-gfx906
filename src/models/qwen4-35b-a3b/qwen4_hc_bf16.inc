@@ -97,6 +97,7 @@ __global__ void __launch_bounds__(hc_bf16_up_threads) k_q4_hc_bf16_up_mix(const 
 
 #include "qwen4_hc_bf16_nt3.inc"
 #include "qwen4_hc_bf16_nt6.inc"
+#include "qwen4_hc_bf16_verify.inc"
 
 // The fixed geometry uses the maximum reference wave count for each shape.
 // Fall back if a tune entry or G9_WAVES lowered it.
@@ -113,7 +114,8 @@ bool Qwen35::q4_hc_bf16(const std::string & p, const DevMat & Wd, const DevMat &
         const char * value = getenv("G9_HC_BF16_FUSE");
         return value && strcmp(value, "1") == 0;
     }();
-    if (!enabled || nt < 1 || nt > mv_cols_ || (nt > 4 && !q4_hc_bf16_nt6_enabled(nt)) || c_.n_embd != Q4_E ||
+    const bool verify5 = q4_hc_bf16_is_verify5(o_.dflash_verify, nt);
+    if (!enabled || nt < 1 || nt > mv_cols_ || (nt > 4 && !verify5 && !q4_hc_bf16_nt6_enabled(nt)) || c_.n_embd != Q4_E ||
         c_.hc != Q4_HC || c_.hc_rank != Q4_RK) return false;
     const V4Layout & d = Wd.L, & u = Wu.L;
     const int rows = Q4_RK + (inject ? Q4_HC : 0);
@@ -133,8 +135,10 @@ bool Qwen35::q4_hc_bf16(const std::string & p, const DevMat & Wd, const DevMat &
         R, bo, inj, Vv(p + "norm.weight"), normalized, nullptr, Q4_E, c_.eps);
     const dim3 down_grid(d.n_rg, hc_bf16_down_waves);
     if (nt > 4) {
-        q4_hc_bf16_launch_nt6(Wd, Wu, normalized, partial, rows, inject ? inj : nullptr,
-                              xn_.as<float>(), q8, st_);
+        if (verify5) q4_hc_bf16_launch_verify5(Wd, Wu, normalized, partial, rows, inject ? inj : nullptr,
+                                              xn_.as<float>(), q8, st_);
+        else q4_hc_bf16_launch_nt6(Wd, Wu, normalized, partial, rows, inject ? inj : nullptr,
+                                   xn_.as<float>(), q8, st_);
         q8_src_ = xn_.as<float>();
         return true;
     }
@@ -144,7 +148,9 @@ bool Qwen35::q4_hc_bf16(const std::string & p, const DevMat & Wd, const DevMat &
         case 3: k_q4_hc_bf16_down<3><<<down_grid, 64, 0, st_>>>(Wd.mat(0), d.rg_bytes, normalized, partial, rows); break;
         case 4: k_q4_hc_bf16_down<4><<<down_grid, 64, 0, st_>>>(Wd.mat(0), d.rg_bytes, normalized, partial, rows); break;
     }
-    if (!q4_hc_bf16_launch_nt3(Wu.mat(0), u.rg_bytes, partial, normalized, rows, nt,
+    if (!q4_hc_bf16_launch_verify4(o_.dflash_verify, nt, Wu, partial, normalized, rows,
+                                   inject ? inj : nullptr, xn_.as<float>(), q8, st_) &&
+        !q4_hc_bf16_launch_nt3(Wu.mat(0), u.rg_bytes, partial, normalized, rows, nt,
                               inject ? inj : nullptr, xn_.as<float>(), q8, st_)) {
         k_q4_hc_bf16_up_mix<<<dim3(Q4_E / 64, nt), hc_bf16_up_threads, 0, st_>>>(
             Wu.mat(0), u.rg_bytes, partial, normalized, rows, inject ? inj : nullptr, xn_.as<float>(), q8);
