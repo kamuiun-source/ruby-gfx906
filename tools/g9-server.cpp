@@ -19,6 +19,7 @@
 #include "httplib.h"
 #include <nlohmann/json.hpp>
 #include "chat.h"
+#include "g9-qwen4-tools.h"
 #include "common.h"
 #include "gguf_file.h"
 #include "config.h"
@@ -59,6 +60,7 @@ struct ImgSpan {
 };
 struct GenReq {
     SamplerParams sp;
+    bool qwen4_tools = false;
     int max_tokens = 4096;
     std::vector<std::string> stop;
     std::vector<ImgSpan> imgs;   // in order
@@ -246,7 +248,7 @@ private:
         if (S.done) return false;
         if (j.cancel) { out.finish = "cancelled"; S.done = true; return false; }
         if (tx->is_eog(t)) { out.finish = "stop"; S.done = true; return false; }
-        out.text += tx->piece(t);
+        out.text += j.r.qwen4_tools ? qwen4_tool_piece(*tx, t) : tx->piece(t);
         ++out.n_gen;
         for (auto & s : j.r.stop) {
             const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
@@ -709,6 +711,7 @@ int main(int argc, char ** argv) {
     }
     if (alias.empty()) { alias = argv[1]; alias = alias.substr(alias.find_last_of('/') + 1); }
     Arch arch = Arch::QWEN35;
+    bool qwen4 = false;
     DFlash2Options dflash;
     try {   // check the model fits before loading it; the default context shrinks to what fits
         vram_limit_from_env();
@@ -716,6 +719,7 @@ int main(int argc, char ** argv) {
         ff.open(argv[1]);
         const ModelConfig mc = load_config(ff);
         arch = mc.arch;
+        qwen4 = arch == Arch::QWEN35 && mc.qwen.qwen4;
         dflash = DFlash2Options::from_env();
         if (!dflash.path.empty() && (arch != Arch::QWEN35 || !mc.qwen.qwen4 || mtp_d || n_slots != 1))
             throw std::runtime_error("DFlash2 requires Qwen4, one slot, and --mtp disabled");
@@ -737,6 +741,7 @@ int main(int argc, char ** argv) {
     GenEngine & eng = *engp;
     print_vram_use("g9-server");
     Text & tx = *eng.tx;
+    const bool qwen4_tools = qwen4 && qwen4_xml_tools(tx);
     const bool ink_chat = tx.inkling_chat();   // Inkling-family reply blocks and reasoning_effort (Text::inkling_parse)
     std::unique_ptr<Vision> vis;   // --mmproj: image input; encoding is serialised (one mtmd context)
     std::mutex vis_mu;
@@ -812,7 +817,9 @@ int main(int argc, char ** argv) {
                 if (re.is_null() && !think) re = 0;
                 if (!re.is_null()) in.chat_template_kwargs["reasoning_effort"] = re.dump();
             }
-            ink_tools = ink_chat && !in.tools.empty() && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+            const bool parse_tools = !in.tools.empty() && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+            ink_tools = ink_chat && parse_tools;
+            g.qwen4_tools = qwen4_tools && parse_tools;
             *cp = common_chat_templates_apply(tx.templates(), in);
             *pp = common_chat_parser_params(*cp);
             pp->parser = cp->parser;

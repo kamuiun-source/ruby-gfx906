@@ -65,6 +65,85 @@ The [tested Q8_0 GGUF](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED
 has SHA-256 `485982f25cb5664ae57eb875ca6a3150d1ba3639e276611e01ce805cf67875ca`.
 The Qwen4 feature source follows [llama.cpp PR #33695](https://github.com/ggml-org/llama.cpp/pull/33695).
 
+## MI50 startup profiles
+
+Use the split PLE file and the same Q8_0 DFlash2 drafter in both
+profiles. The lists below assume the HIP build, one slot, both LoRAs
+disabled, F16 KV, and a 131,072-token context. Export these variables
+before starting Ruby. With Docker, pass each variable using `-e`.
+
+```sh
+# Both model profiles
+export G9_PLE="$ple" G9_DFLASH2="$draft" G9_DFLASH2_DEPTH=5
+export G9_PCHUNK=2048 G9_HC_BF16_FUSE=1 G9_HC_BF16_FUSE_NT3=1
+export G9_HC_BF16_FUSE_NT6=1 G9_Q8_0_MV_NT6=1
+```
+
+For Soya MXFP4, enable the measured MoE paths.
+
+```sh
+export G9_MMQ_MXFP4=1 G9_MXFP4_GATE_UP=1 G9_MXFP4_DOWN=1
+export G9_MXFP4_ROUTER_FUSE=1 G9_MXFP4_GATE_UP_SHARE=1
+```
+
+For dealignai Q4_K_M, the measured startup settings include the
+six-row ROW and DeltaNet paths and both scalar-load switches.
+
+```sh
+export G9_QWEN4_K_MOE_FUSE=1 G9_QWEN4_K_MOE_FFN=1
+export G9_QWEN4_ROW_NT6=1 G9_QWEN4_SSM_OUT_NT6=1
+export G9_QWEN4_K_GATE_UP_SLOAD=1 G9_QWEN4_K_DOWN_SLOAD=1
+export G9_DFLASH2_Q6_HEAD=1
+```
+
+The Q6_K draft head switch adds about 409 MiB of VRAM. Omit it if
+the memory matters more than the measured 0.7% decode gain. Leave
+`G9_DFLASH2_Q8_HEAD` unset. Leave `G9_MOE_LOOP` unset for MXFP4
+MMQ prefill.
+
+```sh
+build/bin/g9-server "$target" --host 127.0.0.1 --port 18081 \
+  --alias Qwen4-35B-A3B --ctx 131072 --kv f16 --no-think
+```
+
+For Vision, add `--mmproj "$projector"` and use the existing
+[FP16 Vision startup settings](qwen4-vision.md#mi50-server-with-mxfp4-mmq).
+OpenCode uses the base URL `http://127.0.0.1:18081/v1` and the
+model ID `Qwen4-35B-A3B`. Text requests at `temperature: 0` use
+DFlash2. Image requests use ordinary decode.
+
+## Qwen4 native tools over SSE
+
+With an XML Qwen4 template, Ruby keeps the generated tool delimiters
+for the existing llama.cpp chat parser. OpenAI clients receive the
+name and call ID in the first `delta.tool_calls` entry, then append
+the `function.arguments` fragments at the same index. A completed
+call ends with `finish_reason: "tool_calls"`. Send the assistant call
+back in the history followed by a `role: "tool"` message whose
+`tool_call_id` matches it.
+
+```sh
+python3 tools/test-qwen4-tool-sse.py
+```
+
+On MI50 with Soya MXFP4, DFlash2 width 5, temperature zero, and the
+FP16 projector loaded, the smoke test completed with `auto` and
+`required`. One call emitted index 0 and seven argument fragments
+that reconstructed `{"label":"blue circle","count":2}`. The next
+request passed the same call ID in the tool reply. The streamed
+answer returned the confirmation code generated after the first
+request and ended with `stop`.
+
+OpenCode CLI v2.4.2 also completed one call through the configured
+ComfyUI MCP. Its `execute` tool called `comfyui.server_info`, and
+the follow-up answer reported the running server URL returned by
+the tool. This check queried server status.
+
+Ruby keeps the existing tool choice behavior. It does not constrain
+sampling with the template's tool grammar. Whether the model calls a
+tool or calls it again after a result still depends on the prompt and
+tool definitions.
+
 ## MI50 validation
 
 At a 131,072-token context with F16 KV, the six-row `--check-n`
