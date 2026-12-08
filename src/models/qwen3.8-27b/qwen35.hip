@@ -5,6 +5,7 @@
 #include "qwen35.h"
 #include "qwen4_attention_lora.h"
 #include "mv_qwen4_k_ffn.h"
+#include "mv_qwen4_row_nt6.h"
 #include "mv_qwen4_ssm_lora.h"
 #include "gemm.h"
 #include <cstdio>
@@ -2304,7 +2305,8 @@ void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * ou
     } else {
         if (q8_src_ != x) { quantize_q8_1(x, q8_.p, K, nt, st_); q8_src_ = x; }
         if (nt == 1) mvq(W, out);
-        else mv_q8(W, 0, q8_.p, K / QK8, out, W.L.N, nt, st_);
+        else if (!o_.dflash_verify || !qwen4_try_row_nt6(name, W, q8_.p, out, nt, st_))
+            mv_q8(W, 0, q8_.p, K / QK8, out, W.L.N, nt, st_);
     }
     if (add_lora) q4_add_attention_lora(name, x, out, nt, W.L.N);
 }

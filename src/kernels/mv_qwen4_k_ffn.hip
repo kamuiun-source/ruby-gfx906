@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "vecdotq.cuh"
 #include "mv_qwen4_k_ffn.h"
+#include "mv_qwen4_row_nt6.h"
 #include "mv_qwen4_ssm_lora.h"
 
 #include <utility>
@@ -166,5 +167,6 @@ void qwen4_k_down_sum(const DevMat & down, const int * ids, const float * weight
 }
 
 #include "mv_qwen4_ssm_lora.inc"
+#include "mv_qwen4_row_nt6.inc"
 
 } // namespace g9
