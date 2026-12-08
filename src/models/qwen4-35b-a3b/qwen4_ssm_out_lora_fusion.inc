@@ -5,7 +5,8 @@ bool Qwen35::q4_try_ssm_out_lora(int layer, const DevMat & base, int rows) {
                !getenv("G9_WAVES") && !getenv("G9_V4_NT1") && !getenv("G9_V4_SPILL");
     }();
     const auto & layout = base.L;
-    if (!enabled || !q4_attention_lora_ || rows < 1 || rows > 3 || rows > mv_cols_ ||
+    const int max_rows = o_.dflash_verify ? verify_capacity() : 3;
+    if (!enabled || !q4_attention_lora_ || rows < 1 || rows > max_rows || rows > mv_cols_ ||
         layout.type != GGML_TYPE_Q4_K || layout.row || layout.rem || layout.n_mat != 1 ||
         layout.K != 4096 || layout.N != 2048 || layout.n_rg != 32 || layout.nsb_full != 16 ||
         tune_get(TUNE_MV_S, layout.type, layout.N, layout.K) > 0) return false;

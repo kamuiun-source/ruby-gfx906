@@ -148,10 +148,12 @@ independent of the QKV/Z and Q/K/V batching flags.
 
 The low-rank A projection still uses the original FP32 activation.
 The fused writeback preserves the base's Q8_1 input, FP32 summation
-order, and the LoRA B projection's rank-order FMA. The path handles
-one to three tokens in one grid on the standard V4 Q4_K layout for the
-4096-by-2048 projection with a rank-16 adapter. Wide prefill, unsupported
-layouts or ranks, and custom matvec tuning use the existing path.
+order, and the LoRA B projection's rank-order FMA. The same flag covers
+one to three tokens in the regular decode and MTP paths, and up to six
+rows in DFlash2 verification. It uses the standard V4 Q4_K layout for
+the 4096-by-2048 projection with a rank-16 adapter. Wide prefill,
+unsupported layouts or ranks, and custom matvec tuning use the existing
+path.
 
 ### MI50 ssm_out writeback A/B
 
@@ -181,3 +183,25 @@ session ran two warm-ups and three timed repeats. The generated text,
 | On | 131.8, 131.7, 131.8, 132.2, 132.2, 132.2 | 131.98 | 17.07 |
 
 Mean decode throughput improved by 4.2%.
+
+### DFlash2 verification on MI50
+
+The Q4_K_M split-PLE target used both HanaLLM and LPFchan, 128K
+context with F16 KV, and the Q8_0 DFlash2 drafter. Only
+`G9_ATTENTION_LORA_SSM_OUT_FUSE` changed between arms. The four- and
+six-row logit probes, including partial commits, matched one-token
+decode bit for bit across all 248,320 FP32 logits in 170 rows per arm.
+
+| DFlash2 width 5 workload | Off (tok/s) | On (tok/s) |
+| --- | ---: | ---: |
+| Six English prompts, arithmetic mean | 95.48 | 98.11 |
+| Three Japanese prompts, arithmetic mean | 54.81 | 56.43 |
+| 32,769-token input, 128 generated tokens | 88.7 | 90.3 |
+
+Short prompts ran twice per arm in off/on/on/off order. The 32K replay
+ran once per arm. Generated text and speculation counts matched. In a
+separate 512-input-token trace, width 5 ran 26 verification cycles.
+The DeltaNet output projection and its adapter used 3,840 kernel
+launches and 71.93 ms of GPU time off, and 1,560 launches and 43.41 ms on.
+The trace also confirmed the QKV/Z LoRA, Q/K/V LoRA, BF16 mixer, and
+Q4_K MoE router and FFN dispatches on the six-row verification path.
