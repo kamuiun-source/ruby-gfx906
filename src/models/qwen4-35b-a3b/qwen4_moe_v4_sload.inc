@@ -7,6 +7,14 @@ static bool q4_moe_v4_sload_enabled() {
     return enabled;
 }
 
+static bool q4_moe_q6_down_v4_enabled() {
+    static const bool enabled = [] {
+        const char * value = getenv("G9_QWEN4_K_MOE_Q6_DOWN_V4");
+        return value && strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
 static bool try_q4_moe_v4_sload(int nt, bool verify, ggml_type gate_type, ggml_type down_type,
         const DevMat & gate, const DevMat & up, const DevMat & down,
         const DevMat & shared_gate, const DevMat & shared_up, const DevMat & shared_down,
@@ -24,14 +32,23 @@ static bool try_q4_moe_v4_sload(int nt, bool verify, ggml_type gate_type, ggml_t
             gate.d, up.d, gate.L.mat_bytes, gate.L.rg_bytes, ids, slots, experts, input,
             shared_gate.mat(0), shared_up.mat(0), shared_gate.L.rg_bytes, intermediate, hidden, shared_hidden);
     };
-    const auto launch_down = [&](auto type) {
-        k_q4_down<decltype(type)::value, GGML_TYPE_Q8_0, true><<<down_grid, 64 * (experts + 1), 0, stream>>>(
+    const auto launch_down = [&](auto type, auto partial) {
+        k_q4_down<decltype(type)::value, GGML_TYPE_Q8_0, true, decltype(partial)::value><<<down_grid, 64 * (experts + 1), 0, stream>>>(
             down.d, down.L.mat_bytes, down.L.rg_bytes, ids, weights, shared_scale, experts, intermediate,
             hidden, shared_down.mat(0), shared_down.L.rg_bytes, shared_hidden, out);
     };
     if (gate_type == GGML_TYPE_Q5_K) launch_gate(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{});
     else launch_gate(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{});
-    if (down_type == GGML_TYPE_Q5_K) launch_down(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{});
-    else launch_down(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{});
+    if (down_type == GGML_TYPE_Q5_K)
+        launch_down(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{}, std::false_type{});
+    else if (q4_moe_q6_down_v4_enabled()) {
+        launch_down(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{}, std::true_type{});
+        static const bool logged = [] {
+            fprintf(stderr, "Qwen4 MoE: launched four-row Q6_K down with partial V4 loads\n");
+            return true;
+        }();
+        (void) logged;
+    } else
+        launch_down(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{}, std::false_type{});
     return true;
 }

@@ -317,6 +317,7 @@ static __device__ __forceinline__ void q4_yload(const block_q8_1 * __restrict__ 
 }
 
 #include "qwen4_moe_v4_sload_device.inc"
+#include "qwen4_moe_q6_down_v4.inc"
 
 // gate + up + SwiGLU -> q8_1, experts and the shared expert in one launch. Grid (F / 64, nz + nt), block 512 (8 waves).
 // Row z < nz: expert ids[z] of token z / K (TG: the gate / up type, K-quant), else the shared expert (Q8_0) of token
@@ -379,7 +380,7 @@ __global__ void __launch_bounds__(512) k_q4_gu(const uint8_t * __restrict__ Wg, 
 
 // down of the K experts and the shared expert + the weighted sum (k_moe_out's math). Grid (E / 64, nt), block 64 (K + 1):
 // wave k < K expert ids[t K + k] (TD: Q5_K / Q6_K), wave K the shared expert (Q8_0); out[t] = sum_k w dn_k + sh sg[t].
-template <ggml_type TD, ggml_type TS, bool Scalar = false>
+template <ggml_type TD, ggml_type TS, bool Scalar = false, bool Q6PartialLoads = false>
 __global__ void __launch_bounds__(576) k_q4_down(const uint8_t * __restrict__ Wd, size_t mat_bytes, size_t rg_bytes, const int * __restrict__ ids,
         const float * __restrict__ wts, const float * __restrict__ sg, int K, int F, const block_q8_1 * __restrict__ hq, const uint8_t * __restrict__ Sd,
         size_t srg_bytes, const block_q8_1 * __restrict__ shq, float * __restrict__ out) {
@@ -413,6 +414,8 @@ __global__ void __launch_bounds__(576) k_q4_down(const uint8_t * __restrict__ Wd
                 const int slot = __builtin_amdgcn_readfirstlane(k);
                 const auto * act = q4_moe_scalar_input(hq + (int64_t(t) * K + slot) * NB + sb * 8);
                 q5k_sb_scalar(base + (size_t) sb * W * 256, lane, act, ysum + k * NB + sb * 8, a);
+            } else if constexpr (Q6PartialLoads && TD == GGML_TYPE_Q6_K) {
+                q4_moe_q6_down_v4(base, lane, yb, ys16 + 2 * k * NB, a);
             } else {
                 kq_sb<TD>(base + (size_t) sb * W * 256, lane, yb + sb * 8 * G * 9, ysum + k * NB + sb * 8 * G, ys16 + 2 * k * NB + sb * 16 * G, a);
             }

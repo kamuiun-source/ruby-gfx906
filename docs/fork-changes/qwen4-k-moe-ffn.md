@@ -174,3 +174,34 @@ The text, verification cycles, and draft acceptance matched. The
 separate fixed-input probe compared all 248,320 FP32 logits in 361
 draft rows and 361 target rows, including 87 four-row batches.
 Both sets of logits matched bit for bit.
+
+### Block-at-a-time V4 loads for Q6_K down
+
+Set `G9_QWEN4_K_MOE_Q6_DOWN_V4=1` before startup, or pass
+`-e G9_QWEN4_K_MOE_Q6_DOWN_V4=1` before the Docker image name.
+It defaults to off and depends on `G9_QWEN4_K_MOE_V4_SLOAD=1`.
+It applies to the routed Q6_K down projections in four-row DFlash2
+verification batches with a Q8_0 shared expert. Enpitsu-JA has 24
+such layers. The port loads one 210-byte block at a time and
+retains the original Q6_K dot and expert accumulation order.
+
+With the existing scalar-load path on in both arms, the same MI50
+Japanese short-text test ran off/on/on/off, with DFlash2 width 3,
+both LoRAs off, 128K F16 KV, and the FP16 projector loaded.
+
+| Prompt | Off (tok/s) | On (tok/s) |
+| --- | ---: | ---: |
+| Short story | 76.32 | 77.34 |
+| Instructions | 91.42 | 92.71 |
+| Python | 142.40 | 144.51 |
+| Total tokens divided by total decode time | 88.59 | 89.82 |
+
+The same 498 of 2,096 proposed tokens were accepted in both arms.
+Generated text matched on every prompt. A fixed-input probe compared
+all 248,320 FP32 logits in 361 draft rows and 361 target rows.
+Both sets matched bit for bit. The probe included 87 four-row batches.
+
+A separate GPU trace with HIP graph replay disabled measured 6,192
+four-row Q6_K down launches per arm, including warm-ups. Mean kernel
+time decreased from 54.69 to 45.74 microseconds. Private memory
+decreased from 24 to 0 bytes per work item.
