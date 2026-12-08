@@ -73,6 +73,9 @@ static __device__ __forceinline__ void store_swiglu(float g, float u, block_q8_1
 }
 
 #include "mv_qwen4_k_shared.inc"
+#include "mv_qwen4_k_gate_up_sload.inc"
+
+template <bool ScalarLoads = false>
 
 __global__ void __launch_bounds__(512) fused_gate_up(const uint8_t * gate, const uint8_t * up, size_t matrix_bytes,
         size_t group_bytes, const int * ids, const block_q8_1 * input, block_q8_1 * hidden) {
@@ -82,15 +85,21 @@ __global__ void __launch_bounds__(512) fused_gate_up(const uint8_t * gate, const
     const int waves = blockDim.x / (2 * wave_size);
     const bool is_up = wave >= waves;
     const size_t offset = size_t(ids[slot]) * matrix_bytes + blockIdx.x * group_bytes;
-    const auto * y = reinterpret_cast<const uint32_t *>(input + (slot / picks) * (width / QK8));
-    __shared__ block_q8_1 local[width / QK8];
-    auto * data = reinterpret_cast<uint32_t *>(local);
-    for (int i = threadIdx.x; i < width / QK8 * sizeof(block_q8_1) / sizeof(uint32_t); i += blockDim.x)
-        data[i] = y[i];
-    __syncthreads();
+    const auto * token_input = input + (slot / picks) * (width / QK8);
+    const auto * tile = (is_up ? up : gate) + offset;
+    const int first = wave - (is_up ? waves : 0);
     extern __shared__ float partial[];
-    partial[threadIdx.x] = ordered_partial<GGML_TYPE_Q4_K, width>(
-        (is_up ? up : gate) + offset, local, wave - (is_up ? waves : 0), waves, lane);
+    if constexpr (ScalarLoads) {
+        partial[threadIdx.x] = qwen4_q4_scalar_partial<width>(tile, token_input, __builtin_amdgcn_readfirstlane(first), waves, lane);
+    } else {
+        const auto * y = reinterpret_cast<const uint32_t *>(token_input);
+        __shared__ block_q8_1 local[width / QK8];
+        auto * data = reinterpret_cast<uint32_t *>(local);
+        for (int i = threadIdx.x; i < width / QK8 * sizeof(block_q8_1) / sizeof(uint32_t); i += blockDim.x)
+            data[i] = y[i];
+        __syncthreads();
+        partial[threadIdx.x] = ordered_partial<GGML_TYPE_Q4_K, width>(tile, local, first, waves, lane);
+    }
     __syncthreads();
     if (wave == 0) {
         float g = 0.0f, u = 0.0f;
@@ -103,6 +112,7 @@ __global__ void __launch_bounds__(512) fused_gate_up(const uint8_t * gate, const
 }
 
 #include "mv_qwen4_k_down_v4.inc"
+#include "mv_qwen4_k_down_sload.inc"
 
 template <ggml_type T, bool V4BlockLoads = false>
 __global__ void __launch_bounds__(512) fused_down_sum(const uint8_t * down, size_t matrix_bytes,
@@ -117,7 +127,8 @@ __global__ void __launch_bounds__(512) fused_down_sum(const uint8_t * down, size
     float acc = 0.0f;
     // One wave per expert. Add each reference split-K partial in the same
     // order even when the reference used multiple waves per expert.
-    if constexpr (V4BlockLoads) acc = qwen4_q6_down_v4(w, y, lane);
+    if constexpr (V4BlockLoads && T == GGML_TYPE_Q6_K) acc = qwen4_q6_down_v4(w, y, lane);
+    else if constexpr (V4BlockLoads) acc = qwen4_q4_down_scalar(w, y, lane);
     else for (int k = 0; k < waves; ++k)
         acc += ordered_partial<T, hidden_width>(w, y, k, waves, lane);
     __shared__ float partial[picks][wave_size];
@@ -141,9 +152,15 @@ void qwen4_k_gate_up(const DevMat & gate, const DevMat & up, const int * ids,
                     const DevMat & shared_gate, const DevMat & shared_up, const void * input,
                     void * hidden, void * shared_hidden, int nt, int waves, hipStream_t stream) {
     const int threads = 2 * wave_size * waves;
-    fused_gate_up<<<dim3(hidden_width / wave_size, nt * picks), threads, threads * sizeof(float), stream>>>(
-        gate.d, up.d, gate.L.mat_bytes, gate.L.rg_bytes, ids, static_cast<const block_q8_1 *>(input),
-        static_cast<block_q8_1 *>(hidden));
+    const dim3 grid(hidden_width / wave_size, nt * picks);
+    if (qwen4_q4_gate_scalar_enabled(nt))
+        fused_gate_up<true><<<grid, threads, threads * sizeof(float), stream>>>(
+            gate.d, up.d, gate.L.mat_bytes, gate.L.rg_bytes, ids, static_cast<const block_q8_1 *>(input),
+            static_cast<block_q8_1 *>(hidden));
+    else
+        fused_gate_up<><<<grid, threads, threads * sizeof(float), stream>>>(
+            gate.d, up.d, gate.L.mat_bytes, gate.L.rg_bytes, ids, static_cast<const block_q8_1 *>(input),
+            static_cast<block_q8_1 *>(hidden));
     fused_shared_gate_up<<<dim3(hidden_width / 32, nt), 512, 0, stream>>>(
         shared_gate.d, shared_up.d, shared_gate.L.row_bytes, static_cast<const block_q8_1 *>(input),
         static_cast<block_q8_1 *>(shared_hidden));
@@ -155,7 +172,10 @@ void qwen4_k_down_sum(const DevMat & down, const int * ids, const float * weight
     const dim3 grid(width / wave_size, nt);
     auto * y = static_cast<const block_q8_1 *>(hidden);
     auto * sy = static_cast<const block_q8_1 *>(shared_hidden);
-    if (down.L.type == GGML_TYPE_Q4_K)
+    if (down.L.type == GGML_TYPE_Q4_K && qwen4_q4_down_scalar_enabled(nt, waves))
+        fused_down_sum<GGML_TYPE_Q4_K, true><<<grid, picks * wave_size, 0, stream>>>(
+            down.d, down.L.mat_bytes, down.L.rg_bytes, ids, weights, shared_gate, y, shared_down.d, shared_down.L.row_bytes, sy, waves, output);
+    else if (down.L.type == GGML_TYPE_Q4_K)
         fused_down_sum<GGML_TYPE_Q4_K><<<grid, picks * wave_size, 0, stream>>>(
             down.d, down.L.mat_bytes, down.L.rg_bytes, ids, weights, shared_gate, y, shared_down.d, shared_down.L.row_bytes, sy, waves, output);
     else if (nt == 6 && waves == 1)

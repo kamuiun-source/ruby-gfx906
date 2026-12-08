@@ -74,3 +74,72 @@ against single-token decode and matched bit for bit. In a separate
 The short tests ran once per binary after two warm-up requests.
 The 32K replay ran once per binary. Generated text, verification cycle
 counts, and draft acceptance matched across the two binaries.
+
+## Q4_K gate/up scalar loads in six-row DFlash2 verification
+
+Set `G9_QWEN4_K_GATE_UP_SLOAD=1` before startup, or pass
+`-e G9_QWEN4_K_GATE_UP_SLOAD=1` before the Docker image name. The flag
+defaults to off and requires the eligible fused FFN path enabled by
+`G9_QWEN4_K_MOE_FFN=1`. It affects only six-row routed Q4_K gate/up
+batches.
+
+The kernel uses wave-uniform Q8_1 scalar loads from the existing V4
+matvec technique. It keeps the packed Q4_K weights, the original MMVQ
+dot and split-K reduction order, and the fused SwiGLU quantization.
+
+The MI50 A/B used the same three short Japanese prompts with both
+LoRAs disabled, DFlash2 width 5, split PLE, and 128K configured context
+with F16 KV. There were two sessions per arm, in off/on/on/off order,
+with two warm-up requests per session and zero reused prompt tokens.
+
+| Metric | Off | On |
+| --- | ---: | ---: |
+| Short story | 50.27 tok/s | 50.97 tok/s |
+| Instructions | 55.66 tok/s | 56.13 tok/s |
+| Python | 97.98 tok/s | 99.06 tok/s |
+| Total tokens divided by total decode time | 57.02 tok/s | 57.66 tok/s |
+| Mean decode time per cycle | 29.75 ms | 29.42 ms |
+| Draft acceptance | 14.03% | 14.03% |
+
+Both arms produced identical text and draft counts on all three
+prompts. All 248,320 FP32 logits per row matched single-token decode
+bit for bit across 170 verification rows in each arm.
+
+A separate kernel trace with HIP graph replay disabled confirmed the
+scalar-load dispatch. Routed gate/up GPU time moved from 3.69 to
+3.65 ms per cycle. The trace and server A/B used separate passes.
+
+## Q4_K down scalar loads in six-row DFlash2 verification
+
+Set `G9_QWEN4_K_DOWN_SLOAD=1` before startup, or pass
+`-e G9_QWEN4_K_DOWN_SLOAD=1` before the Docker image name. The flag
+defaults to off. It requires the fused FFN path enabled by
+`G9_QWEN4_K_MOE_FFN=1` and applies to six-row routed Q4_K down
+projections with two split-K partials. The gate/up scalar-load flag
+controls a separate dispatch.
+
+The down path reuses the V4 wave-uniform Q8_1 scalar loads and keeps
+both split-K partials and the expert-slot accumulation order. Shared
+expert down and Q6_K use their existing paths.
+
+On one MI50 with both LoRAs disabled, DFlash2 width 5, split PLE,
+and 128K configured context with F16 KV, both arms enabled the gate/up
+scalar loads. The same three short Japanese prompts were measured in
+off/on/on/off session order, with two warm-ups per session and zero
+reused prompt tokens.
+
+| Prompt | Off (tok/s) | On (tok/s) |
+| --- | ---: | ---: |
+| Short story | 50.77 | 51.11 |
+| Instructions | 55.91 | 56.29 |
+| Python | 98.20 | 99.31 |
+| Total tokens divided by total decode time | 57.41 | 57.82 |
+
+Both arms generated the same text and accepted 500 of 3,564 proposed
+tokens. All 248,320 FP32 logits per row matched single-token decode
+bit for bit across 170 verification rows in each arm.
+
+In a separate GPU trace with HIP graph replay disabled, the Q4_K
+down/sum kernels decreased from 1.30 to 1.18 ms per DFlash2 cycle,
+including the fallback for batches under six rows. The Q6_K down/sum
+kernels took 1.68 ms per cycle in both arms.
