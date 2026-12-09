@@ -38,9 +38,9 @@ and scale. Ruby reads PLE from host memory with both single-file and
 split-file models.
 
 The dealignai `Qwen4-35B-A3B-Q4_K_M.gguf` does not carry an embedded
-MTP head. To enable MTP, use `--mtp 2 --mtp-file /models/path/to/mtp-Qwen4-35B-A3B-Q8_0.gguf`.
+MTP head. To enable MTP, use `--mtp 2 --mtp-file /models/shared/Qwen4-35B-A3B/mtp/mtp-Qwen4-35B-A3B-Q8_0.gguf`.
 The tested ggml-org sidecar has the same tokenizer tokens and BPE merges
-as the dealignai trunk. For GPU vision, add `--mmproj /models/path/to/mmproj.gguf`
+as the dealignai trunk. For GPU vision, add `--mmproj /models/shared/Qwen4-35B-A3B/vision/mmproj-Qwen4-35B-A3B-Uncensored-ja-fixed-F16-from-BF16.gguf`
 and set `G9_VISION_GPU=1`. The same Qwen4 FP16 projector used with the
 MXFP4 model worked with this Q4_K_M model as well.
 

@@ -27,6 +27,10 @@ For diagnostics, `G9_HC_BF16_FUSE_LOG=1` adds BF16 dispatch logging,
 and `g9-gen --check-n` runs the verification probe described below.
 `GGML_HIP` is the build option for the required ggml backend.
 
+The shared Docker path for the drafter is
+`/models/shared/Qwen4-35B-A3B/dflash2/Qwen4-35B-A3B-Dflash2-Q8_0.gguf`.
+For a native launch, use the matching host path under the model directory.
+
 Minimal server or CLI launch at the default width:
 
 ```sh

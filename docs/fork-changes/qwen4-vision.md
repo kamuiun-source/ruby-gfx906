@@ -1,11 +1,12 @@
 # Qwen4 image input
 
-Start Ruby with the Qwen4 model and its matching BF16 vision projector:
+For a native launch, set `model_dir` to the host model directory and
+point Ruby at the shared BF16 vision projector:
 
 ```sh
 G9_PLE=/path/to/MODEL-ple.gguf build/bin/g9-server /path/to/MODEL-trunk.gguf \
   --ctx 131072 --kv f16 --mtp 2 --no-think \
-  --mmproj /path/to/mmproj-Qwen4-35B-A3B-Uncensored-ja-fixed-BF16.gguf
+  --mmproj "$model_dir/shared/Qwen4-35B-A3B/vision/mmproj-Qwen4-35B-A3B-Uncensored-ja-fixed-BF16.gguf"
 ```
 
 The example uses the Japanese-tuned MXFP4 model with a split PLE file.
@@ -57,17 +58,48 @@ values. It removes mask and attention-sink handling from the compiled
 kernel, and preserves the reference tile geometry and key splits. The
 first tuned launch is logged as `G9_VISION_FA72`.
 
-## MI50 server with MXFP4 MMQ
+## MI50 server with Enpitsu-JA and shared model files
 
-On the machine used for the benchmarks, the stopped container can be
-started again with its saved configuration:
+Set `model_dir` to the host directory mounted at `/models` and set
+`render_node` to the MI50 render device. Run from the checkout with the
+HIP-enabled `build/bin/g9-server` already built. The two Enpitsu-JA shards
+stay in the Enpitsu-JA directory. The FP16 projector and DFlash2 drafter
+come from the shared directory.
 
 ```sh
-docker start ruby-qwen4-vision-interactive-f16-fa72-exact-mmq
-curl -fsS http://127.0.0.1:18081/health
+model_dir=/absolute/path/to/llm_models
+render_node=/dev/dri/renderD128
+enpitsu=/models/yasono-enpitsu/Qwen4-35B-A3B-Enpitsu-JA-GGUF
+trunk="$enpitsu/Qwen4-35B-A3B-Enpitsu-JA-UD-Q4_K_XL-00001-of-00002.gguf"
+ple="$enpitsu/Qwen4-35B-A3B-Enpitsu-JA-UD-Q4_K_XL-00002-of-00002.gguf"
+shared=/models/shared/Qwen4-35B-A3B
+projector="$shared/vision/mmproj-Qwen4-35B-A3B-Uncensored-ja-fixed-F16-from-BF16.gguf"
+drafter="$shared/dflash2/Qwen4-35B-A3B-Dflash2-Q8_0.gguf"
+ruby_image=ghcr.io/g0ldd1/ruby-gfx906@sha256:d889f94596fa86e68e1d6a600c07dcce38a8bc917aceab28c1fe26fa1b824813
+
+docker run -d --name ruby-enpitsu-ja-dflash3-shared-vision \
+  --device /dev/kfd --device "$render_node" \
+  --mount "type=bind,source=$model_dir,target=/models,readonly" \
+  --mount "type=bind,source=$PWD/build/bin/g9-server,target=/usr/local/bin/g9-server,readonly" \
+  -p 127.0.0.1:18081:8080 \
+  -e "G9_PLE=$ple" -e G9_PCHUNK=2048 \
+  -e "G9_DFLASH2=$drafter" -e G9_DFLASH2_DEPTH=3 \
+  -e G9_QWEN4_K_MOE_FUSE=1 -e G9_QWEN4_K_MOE_FFN=1 \
+  -e G9_QWEN4_K_MOE_V4_SLOAD=1 -e G9_QWEN4_K_MOE_Q6_DOWN_V4=1 \
+  -e G9_HC_BF16_FUSE=1 -e G9_HC_BF16_FUSE_NT3=1 \
+  -e G9_VISION_GPU=1 -e G9_VISION_FA72=1 \
+  "$ruby_image" g9-server "$trunk" --host 0.0.0.0 --port 8080 \
+  --ctx 131072 --kv f16 --no-think --alias Qwen4-35B-A3B \
+  --mmproj "$projector"
 ```
 
-To recreate it, set `model_dir` to the host directory mounted at
+This launch uses DFlash2 width 3 for greedy text requests. Image requests
+use regular decoding. For the separate external MTP configuration, see
+the [Qwen4 LoRA startup notes](qwen4-output-lora.md).
+
+## MI50 server with MXFP4 MMQ
+
+Set `model_dir` to the host directory mounted at
 `/models`. Set `trunk`, `ple`, and `projector` to the model paths inside
 that mount, and set `render_node` to the MI50 render device. Run from
 the checkout with the HIP-enabled `build/bin/g9-server` already built.
@@ -76,11 +108,11 @@ the checkout with the HIP-enabled `build/bin/g9-server` already built.
 model_dir=/absolute/path/to/llm_models
 trunk=/models/path/to/MODEL-trunk.gguf
 ple=/models/path/to/MODEL-ple.gguf
-projector=/models/path/to/mmproj-Qwen4-35B-A3B-Uncensored-ja-fixed-F16-from-BF16.gguf
+projector=/models/shared/Qwen4-35B-A3B/vision/mmproj-Qwen4-35B-A3B-Uncensored-ja-fixed-F16-from-BF16.gguf
 render_node=/dev/dri/renderD128
 ruby_image=ghcr.io/g0ldd1/ruby-gfx906@sha256:d889f94596fa86e68e1d6a600c07dcce38a8bc917aceab28c1fe26fa1b824813
 
-docker run -d --name ruby-qwen4-vision-interactive-f16-fa72-exact-mmq \
+docker run -d --name ruby-qwen4-vision-interactive-f16-fa72-exact-mmq-shared \
   --device /dev/kfd --device "$render_node" \
   --mount "type=bind,source=$model_dir,target=/models,readonly" \
   --mount "type=bind,source=$PWD/build/bin/g9-server,target=/usr/local/bin/g9-server,readonly" \
