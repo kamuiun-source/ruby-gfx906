@@ -15,6 +15,7 @@ class Text;
 struct DFlash2Options {
     std::string path;
     int depth = 5;
+    bool reuse_prefix = false;
     static DFlash2Options from_env();
 };
 
@@ -24,8 +25,11 @@ public:
     ~Qwen4DFlash2();
 
     void begin(Qwen35 & target, int prompt_rows);
-    void finish();
+    bool resume(Qwen35 & target, const std::vector<int32_t> & previous, const std::vector<int32_t> & prompt);
+    void discard_prefix();
+    void finish(bool keep_prefix = false);
     void inject(int end);
+    int prefill_limit() const;
     struct Verification {
         std::array<int32_t, 5> drafts{};
         int count = 0;

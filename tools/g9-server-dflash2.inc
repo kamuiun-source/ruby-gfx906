@@ -6,22 +6,33 @@
         slot.mtp_n = 0;
         slot.drafted = 0;
         slot.t1 = start;
-        slot.ck->clear();
-        model.reset();
-        drafter_->begin(model, int(job.T.size()));
+        int reused = 0;
+        if (drafter_->resume(model, slot.cur, job.T)) {
+            reused = int(slot.cur.size());
+        } else {
+            slot.ck->clear();
+            model.reset();
+            drafter_->begin(model, int(job.T.size()));
+        }
+        job.out.n_reused = reused;
         // Match the regular server's cold prefill boundary before sampling.
         const int last = int(job.T.size()) - 1;
-        if (last > 0) {
-            if (model.pchunk() > 0 && last > Qwen35::NMAX && !getenv("G9_PREFILL_N")) {
-                model.prefill(job.T.data(), last, false);
+        const int chunk = reused ? drafter_->prefill_limit() : last;
+        for (int begin = reused; begin < last;) {
+            const int end = std::min(begin + chunk, last);
+            if (model.pchunk() > 0 && end - begin > Qwen35::NMAX && !getenv("G9_PREFILL_N")) {
+                model.prefill(job.T.data() + begin, end - begin, false);
             } else {
-                for (int begin = 0; begin < last;) {
-                    const int count = std::min(Qwen35::NMAX, last - begin);
+                while (begin < end) {
+                    const int count = std::min(Qwen35::NMAX, end - begin);
                     model.forward_n(job.T.data() + begin, count);
                     model.commit(count);
                     begin += count;
                 }
             }
+            begin = end;
+            // Drain features before another chunk can wrap the pinned ring.
+            if (begin < last) drafter_->inject(model.n_past());
         }
         model.forward_n(job.T.data() + last, 1);
         model.commit(1);

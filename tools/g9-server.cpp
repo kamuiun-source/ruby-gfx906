@@ -265,7 +265,7 @@ private:
     void finish(int s) {
         Slot & S = S_[s];
         Job & j = *S.job;
-        if (S.dflash) drafter_->finish();
+        if (S.dflash) drafter_->finish(j.err.empty() && j.out.finish != "cancelled");
         j.out.t_gen = std::chrono::duration<double>(clk::now() - S.t1).count();
         const GenOut & o = j.out;
         fprintf(stderr, "g9-server: slot %d: prompt %d (%d reused), %d generated (%s), %.1f tok/s, %s%s",
@@ -324,6 +324,7 @@ private:
         auto t0 = clk::now();
         S.dflash = drafter_ && j.r.imgs.empty() && j.r.sp.temp <= 0.f;
         if (S.dflash) { start_dflash(S, t0); return; }
+        if (drafter_) drafter_->discard_prefix();
         // ---- prefix reuse
         size_t L = 0;
         while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;

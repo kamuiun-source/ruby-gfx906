@@ -2,8 +2,7 @@
 
 ## Startup settings
 
-Ruby reads three DFlash2-specific environment variables. The minimum
-configuration sets `G9_DFLASH2` to the RadixArk Qwen4-35B-A3B DFlash2
+The minimum configuration sets `G9_DFLASH2` to the RadixArk Qwen4-35B-A3B DFlash2
 Q8_0 GGUF path. Width 5 verifies up to six rows including the already
 selected token.
 
@@ -11,6 +10,7 @@ selected token.
 | --- | --- | --- |
 | `G9_DFLASH2` | Unset (disabled) | Drafter GGUF path. An empty value also disables DFlash2. |
 | `G9_DFLASH2_DEPTH` | `5` | Maximum proposed tokens, from `1` to `5`. Read only when a drafter path is set. |
+| `G9_DFLASH2_KV_REUSE` | Off | Set to `1` at server startup with `G9_DFLASH2` to reuse a live text prefix. Applies at all supported widths. |
 | `G9_DFLASH2_Q8_HEAD` | Off | Set to `1` to try the gfx906 drafter `output.weight` path. Leave unset for normal use. The MI50 A/B found no clear end-to-end gain and the packed weights need about 515 MiB of additional VRAM. |
 
 The width-5 MI50 profile also used these target-side settings. The
@@ -55,7 +55,24 @@ mount the draft GGUF. Keep existing target settings such as `G9_PLE` for split
 models. DFlash2 requires the HIP ggml backend and runs with one server
 slot. Omit `--mtp`. On the server, temperature-zero text requests use
 DFlash2. Requests with images or positive temperature use plain decode.
-DFlash2 text requests prefill from the start to rebuild the draft KV.
+DFlash2 text requests prefill from the start by default. With
+`G9_DFLASH2_KV_REUSE=1`, Ruby keeps the target KV and recurrent state and
+the drafter's sliding-window KV after a completed request. When the next
+text prompt strictly extends the committed token sequence, Ruby prefills
+its suffix. A different token prefix, an intervening plain request, a
+cancelled or failed request, or a server restart requires a full prefill.
+The server log's `reused` count and the API's `timings.cache_n` show how
+many prompt tokens were reused.
+
+On MI50 with Enpitsu-JA UD-Q4_K_XL, DFlash2 width 3, 128K F16 KV
+and the FP16 projector loaded, a text follow-up reused 4,970 of
+4,998 tokens. Ruby's reported prefill went from 3.52 s to 0.09 s.
+A follow-up with 3,344 new tokens reused 5,001 and went from 6.02 s
+to 2.63 s. Editing the earlier prompt reused zero tokens. All four
+streamed replies matched across the two settings.
+In a separate tool round trip, the tool result request reused 219 of
+242 tokens and the assistant returned the confirmation phrase supplied
+by the tool. The same server also identified a red image.
 
 Ruby captures the mixed input to the token mixer at layers 20, 24, 28,
 32 and 36 (zero-based). The ROCm drafter uses the bundled llama.cpp

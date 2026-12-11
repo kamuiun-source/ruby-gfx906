@@ -116,6 +116,8 @@ DFlash2Options DFlash2Options::from_env() {
     const char * path = std::getenv("G9_DFLASH2");
     if (!path || !*path) return options;
     options.path = path;
+    if (const char * reuse = std::getenv("G9_DFLASH2_KV_REUSE"))
+        options.reuse_prefix = std::strcmp(reuse, "1") == 0;
     if (const char * depth = std::getenv("G9_DFLASH2_DEPTH")) {
         const char * end = depth + std::strlen(depth);
         const auto parsed = std::from_chars(depth, end, options.depth);
@@ -137,6 +139,8 @@ struct Qwen4DFlash2::Impl {
     int mask = 0;
     int top_k = 0;
     int vocab = 0;
+    bool reuse_prefix = false;
+    bool prefix_ready = false;
     common_batch batch;
 
     static void capture(void * data, int layer, int pos, int rows, const float * x, hipStream_t stream) {
@@ -173,6 +177,7 @@ Qwen4DFlash2::Qwen4DFlash2(const DFlash2Options & options, const GGUFFile & targ
     d.mask = llama_vocab_mask(vocab);
     d.top_k = llama_model_dflash_selector_top_k(d.model.get());
     d.depth = options.depth;
+    d.reuse_prefix = options.reuse_prefix;
     d.capacity = llama_model_n_swa(d.model.get()) + Qwen35::DFLASH_VERIFY_MAX;
     if (d.mask < 0 || d.mask >= d.vocab || d.top_k < 1 || d.top_k > 32 || d.capacity <= Qwen35::DFLASH_VERIFY_MAX)
         throw std::runtime_error("DFlash2: invalid vocabulary, selector or attention window");
@@ -196,21 +201,47 @@ Qwen4DFlash2::Qwen4DFlash2(const DFlash2Options & options, const GGUFFile & targ
 
 Qwen4DFlash2::~Qwen4DFlash2() = default;
 int Qwen4DFlash2::depth() const { return impl_->depth; }
+int Qwen4DFlash2::prefill_limit() const { return impl_->capacity - Qwen35::DFLASH_VERIFY_MAX; }
 
 void Qwen4DFlash2::begin(Qwen35 & target, int prompt_rows) {
     auto & d = *impl_;
+    discard_prefix();
     if (!target.cfg().qwen4 || target.cfg().n_embd != hidden || target.cfg().n_layer != 40 ||
         target.n_vocab() != d.vocab || target.n_past() != 0 || target.pos_off() != 0)
         throw std::runtime_error("DFlash2: expected a fresh Qwen4-35B-A3B text sequence");
     llama_memory_clear(llama_get_memory(d.context.get()), false);
-    d.next_pos = std::max(0, prompt_rows - (d.capacity - Qwen35::DFLASH_VERIFY_MAX));
+    d.next_pos = std::max(0, prompt_rows - prefill_limit());
     d.target = &target;
     target.set_attention_input(Impl::capture, &d);
 }
 
-void Qwen4DFlash2::finish() {
+bool Qwen4DFlash2::resume(Qwen35 & target, const std::vector<int32_t> & previous, const std::vector<int32_t> & prompt) {
+    auto & d = *impl_;
+    if (!d.prefix_ready || d.target || target.pos_off() != 0 || d.next_pos != target.n_past() ||
+        previous.empty() || previous.size() != size_t(d.next_pos) || previous.size() >= prompt.size() ||
+        !std::equal(previous.begin(), previous.end(), prompt.begin()))
+        return false;
+    d.prefix_ready = false;
+    d.target = &target;
+    target.set_attention_input(Impl::capture, &d);
+    return true;
+}
+
+void Qwen4DFlash2::discard_prefix() { impl_->prefix_ready = false; }
+
+void Qwen4DFlash2::finish(bool keep_prefix) {
     auto & d = *impl_;
     if (!d.target) return;
+    if (d.reuse_prefix && keep_prefix) {
+        try {
+            // A terminal verification step can leave committed rows in the
+            // feature buffer without having injected them into the drafter.
+            if (d.next_pos != d.target->n_past()) inject(d.target->n_past());
+            d.prefix_ready = true;
+        } catch (const std::exception & e) {
+            fprintf(stderr, "DFlash2: unable to retain prefix: %s\n", e.what());
+        }
+    }
     d.target->set_attention_input(nullptr, nullptr);
     G9_CK(hipStreamSynchronize(d.target->stream()));
     d.target = nullptr;
