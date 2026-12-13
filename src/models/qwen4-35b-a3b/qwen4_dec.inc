@@ -318,12 +318,13 @@ static __device__ __forceinline__ void q4_yload(const block_q8_1 * __restrict__ 
 
 #include "qwen4_moe_v4_sload_device.inc"
 #include "qwen4_moe_q6_down_v4.inc"
+#include "qwen4_moe_expert_pair_device.inc"
 
 // gate + up + SwiGLU -> q8_1, experts and the shared expert in one launch. Grid (F / 64, nz + nt), block 512 (8 waves).
 // Row z < nz: expert ids[z] of token z / K (TG: the gate / up type, K-quant), else the shared expert (Q8_0) of token
 // z - nz. h = silu(g) u (k_swiglu_q8's formula) -> hq row z (F / 32 blocks) or shq row t.
 // TS: the shared expert's type, Q8_0 (v4 Q8_0, 4 superblocks a wave) or a K-quant (blk.40's Q5_K: one a wave).
-template <ggml_type TG, ggml_type TS, bool Scalar = false>
+template <ggml_type TG, ggml_type TS, bool Scalar = false, bool Share = false>
 __global__ void __launch_bounds__(512) k_q4_gu(const uint8_t * __restrict__ Wg, const uint8_t * __restrict__ Wu, size_t mat_bytes, size_t rg_bytes,
         const int * __restrict__ ids, int nz, int K, const block_q8_1 * __restrict__ y, const uint8_t * __restrict__ Sg, const uint8_t * __restrict__ Su,
         size_t srg_bytes, int F, block_q8_1 * __restrict__ hq, block_q8_1 * __restrict__ shq) {
@@ -331,6 +332,16 @@ __global__ void __launch_bounds__(512) k_q4_gu(const uint8_t * __restrict__ Wg, 
     __shared__ float rg[8][64], ru[8][64];
     const int z = blockIdx.y, tid = threadIdx.x, wave = tid / 64, lane = tid % 64;
     const bool shx = z >= nz;
+    if constexpr (Share) {
+        if (!shx) {
+            const int partner = moe_expert_pair(ids, nz, z);
+            if (partner == -2) return;
+            if (partner >= 0) {
+                q4_moe_pair_gate_up<TG>(Wg, Wu, mat_bytes, rg_bytes, ids[z], z, partner, K, y, hq);
+                return;
+            }
+        }
+    }
     const int t = shx ? z - nz : z / K;
     const auto * input = y + (int64_t) t * (Q4_E / 32);
     if (!Scalar || !shx) q4_yload(input, Q4_E / 32, yi, ysum, ys16);

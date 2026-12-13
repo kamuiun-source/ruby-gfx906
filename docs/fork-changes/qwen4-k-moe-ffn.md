@@ -236,3 +236,44 @@ counters matched for all three prompts. A separate 64-token probe
 compared every FP32 logit for all 248,320 vocabulary items across
 276 target rows, including 20 one-row, 15 two-row, 10 three-row and
 49 four-row verification batches. All logits matched bit for bit.
+
+### Routed expert gate/up weight sharing
+
+Set `G9_QWEN4_K_MOE_GATE_UP_SHARE=1` at startup, or pass
+`-e G9_QWEN4_K_MOE_GATE_UP_SHARE=1` before the Docker image name.
+The flag defaults to off. It requires `G9_QWEN4_K_MOE_V4_SLOAD=1`
+and an eligible fused V4 layer with a Q8_0 shared expert.
+`G9_QWEN4_K_MOE_V4_SLOAD_SHORT=1` also enables eligibility for
+two- and three-row verification batches. The four-row dispatch
+follows the existing V4 path when DFlash2 is enabled.
+
+For Q4_K and Q5_K gate/up, consecutive selections of the same
+routed expert are paired within each eligible batch. Each pair
+loads the same weight block once and keeps each row's original
+dot product, split-K reduction and SwiGLU quantization. The fixed
+shared expert, one-row batches, and down projection use their
+existing dispatch.
+
+The MI50 Enpitsu-JA UD-Q4_K_XL trace used DFlash2 width 3,
+`G9_DFLASH2_P_MIN=0.4` and three Japanese short-text prompts.
+Across 363 verification batches and 40 layers, 132,541 of
+322,560 routed slots repeated an expert within the same layer and
+batch (41.1%). The pairing rule can eliminate 95,673 slot-level
+weight reads (29.7%). With wider DFlash2, the cutoff may also yield
+eligible batches of two to four rows.
+
+With both LoRAs off, DFlash2 width 3 and `p_min=0.4`, the final
+gate/up-only change raised pooled decode speed from 103.78 to
+105.96 tok/s (+2.10%) across two runs of the three prompts per arm.
+Generated text, accepted candidates and verification row counts
+matched. A separate 64-token probe compared all 248,320 FP32
+logits across 276 target rows and matched bit for bit.
+At width 5 with the same cutoff, a one-pass check of the three
+prompts measured 88.48 tok/s off and 92.16 tok/s on. Generated text
+and verification counts matched for the width 5 pair.
+
+The gate/up and down prototype matched the same logit probe.
+Down sharing added an ordered reduction launch and the generated
+down kernels spilled registers. In the smaller-block prototype,
+down sharing alone lowered decode speed to 83.33 tok/s against
+103.75 tok/s for the corresponding baseline.

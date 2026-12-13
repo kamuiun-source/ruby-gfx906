@@ -88,6 +88,7 @@ docker run -d --name ruby-enpitsu-ja-dflash3-shared-vision \
   -e G9_QWEN4_K_MOE_FUSE=1 -e G9_QWEN4_K_MOE_FFN=1 \
   -e G9_QWEN4_K_MOE_V4_SLOAD=1 -e G9_QWEN4_K_MOE_Q6_DOWN_V4=1 \
   -e G9_QWEN4_K_MOE_V4_SLOAD_SHORT=1 \
+  -e G9_QWEN4_K_MOE_GATE_UP_SHARE=1 \
   -e G9_HC_BF16_FUSE=1 -e G9_HC_BF16_FUSE_NT3=1 -e G9_HC_Q8_UP_SHARE=1 \
   -e G9_VISION_GPU=1 -e G9_VISION_FA72=1 \
   "$ruby_image" g9-server "$trunk" --host 0.0.0.0 --port 8080 \

@@ -15,6 +15,8 @@ static bool q4_moe_q6_down_v4_enabled() {
     return enabled;
 }
 
+#include "qwen4_moe_expert_pair.inc"
+
 static bool try_q4_moe_v4_sload(int nt, bool verify, ggml_type gate_type, ggml_type down_type,
         const DevMat & gate, const DevMat & up, const DevMat & down,
         const DevMat & shared_gate, const DevMat & shared_up, const DevMat & shared_down,
@@ -37,8 +39,10 @@ static bool try_q4_moe_v4_sload(int nt, bool verify, ggml_type gate_type, ggml_t
             down.d, down.L.mat_bytes, down.L.rg_bytes, ids, weights, shared_scale, experts, intermediate,
             hidden, shared_down.mat(0), shared_down.L.rg_bytes, shared_hidden, out);
     };
-    if (gate_type == GGML_TYPE_Q5_K) launch_gate(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{});
-    else launch_gate(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{});
+    if (!try_q4_moe_gate_up_share(nt, gate_type, gate, up, shared_gate, shared_up, ids, input, hidden, shared_hidden, stream)) {
+        if (gate_type == GGML_TYPE_Q5_K) launch_gate(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{});
+        else launch_gate(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{});
+    }
     if (down_type == GGML_TYPE_Q5_K)
         launch_down(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{}, std::false_type{});
     else if (q4_moe_q6_down_v4_enabled()) {
