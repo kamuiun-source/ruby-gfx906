@@ -205,3 +205,34 @@ A separate GPU trace with HIP graph replay disabled measured 6,192
 four-row Q6_K down launches per arm, including warm-ups. Mean kernel
 time decreased from 54.69 to 45.74 microseconds. Private memory
 decreased from 24 to 0 bytes per work item.
+
+### V4 loads for one- to three-row DFlash2 verification
+
+Set `G9_QWEN4_K_MOE_V4_SLOAD_SHORT=1` at startup, or pass
+`-e G9_QWEN4_K_MOE_V4_SLOAD_SHORT=1` before the Docker image name.
+It defaults to off and requires `G9_QWEN4_K_MOE_V4_SLOAD=1` and an
+eligible fused V4 MoE layer with a Q8_0 shared expert. Set
+`G9_QWEN4_K_MOE_Q6_DOWN_V4=1` to include the existing Q6_K block
+loads. The additional dispatch applies only during DFlash2 target
+verification, including the one-row anchor when the selector returns
+zero draft candidates. The four-row path remains available through
+the existing settings.
+
+The MI50 A/B used Enpitsu-JA UD-Q4_K_XL, DFlash2 width 3,
+`G9_DFLASH2_P_MIN=0.4`, 128K F16 KV and the standard three Japanese
+prompts. The four-row V4 path and Q8_0 HyperConnections sharing were
+enabled in both arms. The off/on/on/off measurements span two boots
+because an NVMe read failure interrupted the run after the first pair.
+
+| Prompt | Off (tok/s) | On (tok/s) |
+| --- | ---: | ---: |
+| Short story | 89.20 | 90.27 |
+| Instructions | 104.79 | 105.46 |
+| Python | 157.06 | 157.85 |
+| Total tokens divided by total decode time | 102.16 | 103.07 |
+
+The pooled decode gain was 0.90%. Generated text and verification
+counters matched for all three prompts. A separate 64-token probe
+compared every FP32 logit for all 248,320 vocabulary items across
+276 target rows, including 20 one-row, 15 two-row, 10 three-row and
+49 four-row verification batches. All logits matched bit for bit.

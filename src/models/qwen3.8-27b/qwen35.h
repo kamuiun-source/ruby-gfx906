@@ -70,6 +70,7 @@ public:
     // of every token (logits_n(i), device), the output-normed hidden of every token (h_n(i), device); KV rows are
     // written for all n. Per token the arithmetic is decode()'s, so the logits match decode() bit for bit.
     void forward_n(const int32_t * toks, int n);
+    void dflash_forward_n(const int32_t * toks, int n);
     static constexpr int DFLASH_VERIFY_MAX = 6;
     int verify_capacity() const { return o_.dflash_verify ? DFLASH_VERIFY_MAX : NMAX; }
     using AttentionInput = void (*)(void *, int layer, int pos, int rows, const float *, hipStream_t);
@@ -127,6 +128,7 @@ private:
     int & st_po(int s) { return s == slot_ ? pos_off_ : park_[s].pos_off; }
     AttentionInput attention_input_ = nullptr;
     void * attention_input_data_ = nullptr;
+    bool q4_short_verify_ = false;
     int mv_cols_ = NMAX;                   // matvec (not GEMM) up to this many columns (decode_batch: BMAX)
     void mv(const std::string & name, const float * x, int64_t K, float * out, int nt = 1, bool add_lora = true);   // quantise x (if needed) + matvec
     // several matrices on the same x; a prefill chunk runs them as one GEMM (G9_GEMM_NOFUSE=1: separately)

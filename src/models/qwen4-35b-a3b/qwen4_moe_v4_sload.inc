@@ -21,7 +21,7 @@ static bool try_q4_moe_v4_sload(int nt, bool verify, ggml_type gate_type, ggml_t
         const int * ids, const float * weights, const float * shared_scale,
         const block_q8_1 * input, block_q8_1 * hidden, block_q8_1 * shared_hidden,
         float * out, hipStream_t stream) {
-    if (!verify || nt != 4 || !q4_moe_v4_sload_enabled() ||
+    if (!verify || !q4_moe_v4_sload_enabled() ||
         shared_gate.L.type != GGML_TYPE_Q8_0) return false;
     constexpr int experts = 8, intermediate = 512;
     const int slots = nt * experts;
@@ -43,11 +43,7 @@ static bool try_q4_moe_v4_sload(int nt, bool verify, ggml_type gate_type, ggml_t
         launch_down(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{}, std::false_type{});
     else if (q4_moe_q6_down_v4_enabled()) {
         launch_down(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{}, std::true_type{});
-        static const bool logged = [] {
-            fprintf(stderr, "Qwen4 MoE: launched four-row Q6_K down with partial V4 loads\n");
-            return true;
-        }();
-        (void) logged;
+        q4_log_moe_v4_q6_down(nt);
     } else
         launch_down(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{}, std::false_type{});
     return true;

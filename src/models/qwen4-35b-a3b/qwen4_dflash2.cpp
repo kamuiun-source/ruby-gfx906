@@ -308,7 +308,7 @@ Qwen4DFlash2::Verification Qwen4DFlash2::verify(int32_t anchor, int count) {
     std::array<float, Qwen35::DFLASH_VERIFY_MAX> scores{};
     tokens[0] = anchor;
     std::copy_n(result.drafts.begin(), result.count, tokens.begin() + 1);
-    d.target->forward_n(tokens.data(), result.count + 1);
+    d.target->dflash_forward_n(tokens.data(), result.count + 1);
     d.target->topk_rows(d.target->logits_n(0), d.vocab, result.count + 1, 1, winners.data(), scores.data());
     while (result.accepted < result.count && result.drafts[result.accepted] == winners[result.accepted])
         ++result.accepted;
