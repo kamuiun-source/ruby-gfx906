@@ -10,6 +10,7 @@ selected token.
 | --- | --- | --- |
 | `G9_DFLASH2` | Unset (disabled) | Drafter GGUF path. An empty value also disables DFlash2. |
 | `G9_DFLASH2_DEPTH` | `5` | Maximum proposed tokens, from `1` to `5`. Read only when a drafter path is set. |
+| `G9_DFLASH2_P_MIN` | `0` | Startup cutoff for the DFlash2 selector's top-candidate probability, from `0` to `1`. Requires `G9_DFLASH2`. At `0`, all requested candidates go to target verification. |
 | `G9_DFLASH2_KV_REUSE` | Off | Set to `1` at server startup with `G9_DFLASH2` to reuse a live text prefix. Applies at all supported widths. |
 | `G9_DFLASH2_Q8_HEAD` | Off | Set to `1` to try the gfx906 drafter `output.weight` path. Leave unset for normal use. The MI50 A/B found no clear end-to-end gain and the packed weights need about 515 MiB of additional VRAM. |
 
@@ -56,6 +57,12 @@ mount the draft GGUF. Keep existing target settings such as `G9_PLE` for split
 models. DFlash2 requires the HIP ggml backend and runs with one server
 slot. Omit `--mtp`. On the server, temperature-zero text requests use
 DFlash2. Requests with images or positive temperature use plain decode.
+DFlash2 computes the cutoff over the selector's candidates for the
+current predecessor, using the same greedy calculation as llama.cpp.
+It stops adding candidates at the first value below the cutoff. The
+target always verifies the anchor row, even with zero candidates.
+The drafter still generates the full requested block and the server's
+accepted/proposed log counts only the candidates sent to the target.
 DFlash2 text requests prefill from the start by default. With
 `G9_DFLASH2_KV_REUSE=1`, Ruby keeps the target KV and recurrent state and
 the drafter's sliding-window KV after a completed request. When the next
@@ -428,3 +435,28 @@ matched bit for bit, including 361 rows per model at width 3 and
 500 rows per model at width 5. The probes included 87 four-row and
 79 six-row batches at widths 3 and 5, respectively. Width 3 had the
 higher aggregate decode rate on these prompts.
+
+## DFlash2 selector confidence cutoff on MI50
+
+Set `G9_DFLASH2_P_MIN=0.3` or `0.4` before launch, or pass the
+corresponding `-e G9_DFLASH2_P_MIN=...` before the Docker image. The
+cutoff still defaults to `0`.
+
+The comparison used Enpitsu-JA UD-Q4_K_XL, DFlash2 width 3, 128K FP16
+KV, both LoRAs off and the Q8_0 HyperConnections optimization on.
+Each setting ran the same three short Japanese prompts twice after
+two warm-ups. Each setting generated 1,200 tokens in total with
+greedy sampling and zero prompt tokens reused.
+
+| Cutoff | Decode (tok/s) | Target rows | Accepted candidates |
+| --- | ---: | ---: | ---: |
+| 0 | 90.92 | 2,796 | 498 / 2,096 |
+| 0.3 | 97.09 | 2,396 | 488 / 1,686 |
+| 0.4 | 102.59 | 2,016 | 472 / 1,290 |
+
+The generated text and finish reason matched at all three settings.
+A separate 64-token probe compared the target's 248,320 logits at
+each of 189 committed continuation positions with matching token
+histories. Both enabled settings matched the corresponding cutoff-0
+rows bit for bit. The cutoff-0.3 probe included nine anchor-only
+cycles and the cutoff-0.4 probe included twenty.

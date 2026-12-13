@@ -15,6 +15,7 @@ class Text;
 struct DFlash2Options {
     std::string path;
     int depth = 5;
+    float p_min = 0.0f;
     bool reuse_prefix = false;
     static DFlash2Options from_env();
 };
@@ -40,7 +41,7 @@ public:
     int depth() const;
 
 private:
-    void draft(int32_t anchor, int limit, int32_t * output);
+    int draft(int32_t anchor, int limit, int32_t * output);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -15,6 +15,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -109,6 +110,8 @@ llama_model * load_drafter(const std::string & path, const GGUFFile & target, Pa
     return llama_model_init_from_user(metadata.get(), ModelWeights::upload, &weights, params);
 }
 
+#include "qwen4_dflash2_p_min.inc"
+
 } // namespace
 
 DFlash2Options DFlash2Options::from_env() {
@@ -116,6 +119,7 @@ DFlash2Options DFlash2Options::from_env() {
     const char * path = std::getenv("G9_DFLASH2");
     if (!path || !*path) return options;
     options.path = path;
+    options.p_min = dflash2_p_min_from_env();
     if (const char * reuse = std::getenv("G9_DFLASH2_KV_REUSE"))
         options.reuse_prefix = std::strcmp(reuse, "1") == 0;
     if (const char * depth = std::getenv("G9_DFLASH2_DEPTH")) {
@@ -136,6 +140,7 @@ struct Qwen4DFlash2::Impl {
     int next_pos = 0;
     int capacity = 0;
     int depth = 0;
+    float p_min = 0.0f;
     int mask = 0;
     int top_k = 0;
     int vocab = 0;
@@ -177,6 +182,7 @@ Qwen4DFlash2::Qwen4DFlash2(const DFlash2Options & options, const GGUFFile & targ
     d.mask = llama_vocab_mask(vocab);
     d.top_k = llama_model_dflash_selector_top_k(d.model.get());
     d.depth = options.depth;
+    d.p_min = options.p_min;
     d.reuse_prefix = options.reuse_prefix;
     d.capacity = llama_model_n_swa(d.model.get()) + Qwen35::DFLASH_VERIFY_MAX;
     if (d.mask < 0 || d.mask >= d.vocab || d.top_k < 1 || d.top_k > 32 || d.capacity <= Qwen35::DFLASH_VERIFY_MAX)
@@ -265,7 +271,7 @@ void Qwen4DFlash2::inject(int end) {
     }
 }
 
-void Qwen4DFlash2::draft(int32_t anchor, int limit, int32_t * output) {
+int Qwen4DFlash2::draft(int32_t anchor, int limit, int32_t * output) {
     auto & d = *impl_;
     const int start = d.next_pos;
     d.batch.clear();
@@ -275,17 +281,20 @@ void Qwen4DFlash2::draft(int32_t anchor, int limit, int32_t * output) {
     const float * lattice = llama_get_embeddings_nextn(d.context.get());
     if (!lattice) throw std::runtime_error("DFlash2: selector output missing");
     int previous = 0;
+    int proposed = 0;
     for (int i = 1; i <= limit; ++i) {
         const float * row = lattice + i * hidden;
         const float * scores = row + d.top_k + previous * d.top_k;
         previous = int(std::max_element(scores, scores + d.top_k) - scores);
+        if (dflash2_below_confidence(scores, d.top_k, previous, d.p_min)) break;
         const float token = row[previous];
         if (!(token >= 0 && token < d.vocab))
             throw std::runtime_error("DFlash2: selector produced an invalid token");
-        output[i - 1] = static_cast<int32_t>(token);
+        output[proposed++] = static_cast<int32_t>(token);
     }
     if (!llama_memory_seq_rm(llama_get_memory(d.context.get()), 0, start, -1))
         throw std::runtime_error("DFlash2: unable to remove speculative draft KV");
+    return proposed;
 }
 
 Qwen4DFlash2::Verification Qwen4DFlash2::verify(int32_t anchor, int count) {
@@ -294,15 +303,14 @@ Qwen4DFlash2::Verification Qwen4DFlash2::verify(int32_t anchor, int count) {
         d.target->n_past() != d.next_pos || d.next_pos + count >= d.target->n_ctx())
         throw std::runtime_error("DFlash2: invalid verification request");
     Verification result;
-    result.count = count;
-    draft(anchor, count, result.drafts.data());
+    result.count = draft(anchor, count, result.drafts.data());
     std::array<int32_t, Qwen35::DFLASH_VERIFY_MAX> tokens{}, winners{};
     std::array<float, Qwen35::DFLASH_VERIFY_MAX> scores{};
     tokens[0] = anchor;
-    std::copy_n(result.drafts.begin(), count, tokens.begin() + 1);
-    d.target->forward_n(tokens.data(), count + 1);
-    d.target->topk_rows(d.target->logits_n(0), d.vocab, count + 1, 1, winners.data(), scores.data());
-    while (result.accepted < count && result.drafts[result.accepted] == winners[result.accepted])
+    std::copy_n(result.drafts.begin(), result.count, tokens.begin() + 1);
+    d.target->forward_n(tokens.data(), result.count + 1);
+    d.target->topk_rows(d.target->logits_n(0), d.vocab, result.count + 1, 1, winners.data(), scores.data());
+    while (result.accepted < result.count && result.drafts[result.accepted] == winners[result.accepted])
         ++result.accepted;
     result.next = winners[result.accepted];
     d.target->commit(result.accepted + 1);
