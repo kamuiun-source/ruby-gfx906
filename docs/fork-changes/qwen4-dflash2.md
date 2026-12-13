@@ -13,15 +13,16 @@ selected token.
 | `G9_DFLASH2_KV_REUSE` | Off | Set to `1` at server startup with `G9_DFLASH2` to reuse a live text prefix. Applies at all supported widths. |
 | `G9_DFLASH2_Q8_HEAD` | Off | Set to `1` to try the gfx906 drafter `output.weight` path. Leave unset for normal use. The MI50 A/B found no clear end-to-end gain and the packed weights need about 515 MiB of additional VRAM. |
 
-The width-5 MI50 profile also used these target-side settings. The
-two six-row kernels dispatch only on eligible six-row batches. Widths
-1 through 4 never reach that batch size during DFlash2 verification.
+The following settings control target-side verification kernels. Width
+3 normally verifies four rows and width 5 verifies six rows. Shorter
+batches can occur at the generation limit.
 
 | Target-side environment variable | Default | Effect |
 | --- | --- | --- |
 | `G9_HC_BF16_FUSE` | Off | Enables eligible BF16 HyperConnections fusion and is required by the six-row BF16 setting. |
 | `G9_HC_BF16_FUSE_NT6` | Off | Set to `1` with `G9_HC_BF16_FUSE=1` to enable six-row BF16 weight sharing. |
 | `G9_Q8_0_MV_NT6` | Off | Set to `1` to enable six-row V4 Q8_0 weight sharing. |
+| `G9_HC_Q8_UP_SHARE` | Off | Set to `1` at startup to share the Q8_0 HyperConnections up weights across pairs of tokens in four- and six-row DFlash2 verification. Requires the existing Q8_0 fused mixer (`G9_HC_FUSE`, on by default). |
 
 For diagnostics, `G9_HC_BF16_FUSE_LOG=1` adds BF16 dispatch logging,
 and `g9-gen --check-n` runs the verification probe described below.
@@ -397,3 +398,33 @@ A separate GPU trace with HIP graph replay disabled confirmed the
 six-row head dispatch. Over 397 launches per arm including warm-ups,
 the mean output projection time decreased from 1.752 to 1.482 ms
 (15.4%). This kernel-only timing excludes the activation quantizer.
+
+## Q8_0 HyperConnections up weight sharing
+
+Set `G9_HC_Q8_UP_SHARE=1` at server startup or pass
+`-e G9_HC_Q8_UP_SHARE=1` before the Docker image. It defaults to off.
+The path uses the existing Q8_0 fused mixer and applies to four- and
+six-row DFlash2 verification batches. Each block loads one copy of
+the up weights for two rows. The per-row Q8_1 quantization, split-K
+sum, dot product and mix keep their original arithmetic order.
+Other batch sizes use the existing mixer.
+
+The MI50 A/B used Enpitsu-JA UD-Q4_K_XL, two warm-ups per launch and
+the same three short Japanese prompts in off/on/on/off order for each
+width. Both LoRAs were disabled. The server used 128K context, F16 KV
+and the FP16 projector. All timed requests had zero reused prompt
+tokens. Throughput is total generated tokens divided by total decode
+time.
+
+| DFlash2 width | Off (tok/s) | On (tok/s) | Gain | Draft acceptance |
+| --- | ---: | ---: | ---: | ---: |
+| 3 | 89.10 | 90.04 | 1.05% | 23.76% |
+| 5 | 67.80 | 69.63 | 2.71% | 14.76% |
+
+At each width the text, verification cycles and accepted tokens
+matched across settings. A separate fixed-input probe compared all
+248,320 FP32 logits per row in both the target and drafter. All rows
+matched bit for bit, including 361 rows per model at width 3 and
+500 rows per model at width 5. The probes included 87 four-row and
+79 six-row batches at widths 3 and 5, respectively. Width 3 had the
+higher aggregate decode rate on these prompts.

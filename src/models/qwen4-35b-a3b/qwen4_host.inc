@@ -16,6 +16,7 @@ static bool q4_hc_fuse() { static const bool on = !getenv("G9_HC_FUSE") || atoi(
 static int q4_hc_dm() { static const int m = getenv("G9_HC_DM") ? std::max(1, std::min(4, atoi(getenv("G9_HC_DM")))) : 3; return m; }
 
 #include "qwen4_hc_bf16.inc"
+#include "qwen4_hc_q8_up_share.inc"
 
 void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo) {
     const QwenConfig & c = c_;
@@ -39,7 +40,8 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         switch (m) {
 #define Q4_HC_CASE(M_) case M_: \
             k_q4_hcdown<M_><<<gd, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, R, bo, io, nw, hl, ps, NL, sc, c.eps); \
-            k_q4_hcup<4 * M_><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo); break;
+            if (!try_q4_hc_q8_up_share<4 * M_>(o_.dflash_verify, nt, Wu, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, st_)) \
+                k_q4_hcup<4 * M_><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo); break;
         Q4_HC_CASE(1) Q4_HC_CASE(2) Q4_HC_CASE(3) default: Q4_HC_CASE(4)
 #undef Q4_HC_CASE
         }
