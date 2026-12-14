@@ -58,7 +58,9 @@ struct ImgSpan {
     int at = 0, nx = 0, ny = 0;
     std::shared_ptr<const std::vector<float>> embd;
 };
+#include "g9-image-prefix.h"
 struct GenReq {
+    ImageProfile image_prefix;
     SamplerParams sp;
     bool qwen4_tools = false;
     int max_tokens = 4096;
@@ -159,7 +161,7 @@ struct GenEngine {
 class Engine : public GenEngine {
 public:
     Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax, const DFlash2Options & dflash)
-        : mtp_d_(mtp_d), n_ctx_(n_ctx), bmax_(std::max(1, std::min(bmax, (int) Qwen35::BMAX))) {
+        : image_cache_(path, n_ctx, kv_q8), mtp_d_(mtp_d), n_ctx_(n_ctx), bmax_(std::max(1, std::min(bmax, (int) Qwen35::BMAX))) {
         tx = std::make_unique<Text>(path);
         f_.open(path);
         mc_ = load_config(f_);
@@ -374,7 +376,21 @@ private:
             }
             if (a < e) feed_text(a, e);
         };
-        if ((int) L < N - 1) {
+        if (image_cache_.prepare(m, S, T, j.r.image_prefix, feed_text, L)) {
+            out.n_reused = (int) L;
+            if (j.r.image_prefix.prepare_only) {
+                S.cur.assign(T.begin(), T.begin() + j.r.image_prefix.length);
+                S.t1 = clk::now();
+                out.t_prompt = std::chrono::duration<double>(S.t1 - t0).count();
+                out.n_prompt = j.r.image_prefix.length;
+                out.text = "Prepared image-analysis prefix";
+                S.done = true;
+                return;
+            }
+            feed(j.r.image_prefix.length, N - 1);
+        } else if (j.r.image_prefix.prepare_only) {
+            throw std::runtime_error("image prefix storage unavailable");
+        } else if ((int) L < N - 1) {
             feed((int) L, N - 1);
             m.prepare_checkpoint();
             S.ck->save(std::vector<int32_t>(T.begin(), T.end() - 1), st);
@@ -554,6 +570,7 @@ private:
     GGUFFile f_;
     ModelConfig mc_;
     std::unique_ptr<Qwen35> m_;
+    ImagePrefixCache image_cache_;
     std::unique_ptr<Qwen4DFlash2> drafter_;
     std::vector<Slot> S_;
     int mtp_d_, n_ctx_, bmax_;
@@ -848,9 +865,12 @@ int main(int argc, char ** argv) {
                     im.embd = std::make_shared<const std::vector<float>>(std::move(s.embd));
                     g.imgs.push_back(im);
                 }
+                g.image_prefix.length = image_prefix_length(rq, msgs, *cp, tx, vis->marker(), toks, g.imgs, g.image_prefix);
                 fprintf(stderr, "g9-server: %zu image%s (%d from the encoder cache) in %.0f ms (%s encoder), %zu prompt tokens, encode %.1f ms\n",
                         images.size(), images.size() == 1 ? "" : "s", hits, ems, vis->encoder_backend(), toks.size(), encode_ms);
             }
+            if (rq.get_header_value("X-Ruby-Cache-Prepare") == "1" && !g.image_prefix.prepare_only)
+                throw std::runtime_error("unsupported image prefix preparation");
             stream = body.value("stream", false);
             g.sp.temp = body.value("temperature", 0.6f);
             g.sp.top_p = body.value("top_p", 0.95f);

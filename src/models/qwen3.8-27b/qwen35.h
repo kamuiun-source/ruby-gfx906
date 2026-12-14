@@ -81,6 +81,8 @@ public:
     int h_width() const { return c_.qwen4 ? c_.hcw() : c_.n_embd; }   // floats an MTP h row (qwen4exp: the hc-wide residual)
     bool has_mtp() const { return mtp_on_; }
     std::vector<StateRegion> state_regions();       // recurrent state + the pending MTP h (CheckpointStore)
+    std::vector<StateRegion> image_prefix_regions(int n);
+    void resume_image_prefix(const int32_t * tokens, int n);
     void prepare_checkpoint();
     void restore_checkpoint_prefix(const int32_t * tokens, int n);
     void set_n_past(int n) { n_past_ = n; last_n_ = 0; if (kvh_) kvh_rewind(n); }   // host KV: rows past n come from the ring again

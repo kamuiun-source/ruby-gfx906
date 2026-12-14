@@ -3179,5 +3179,6 @@ void Qwen35::logits_to_host(float * out) const {
 #include "qwen4_qsa.inc"
 #include "qwen4_vision.inc"
 #include "qwen4_ple_checkpoint.inc"
+#include "qwen4_image_prefix.inc"
 
 } // namespace g9
