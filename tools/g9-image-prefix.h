@@ -4,6 +4,7 @@
 
 struct ImageProfile {
     std::string definition;
+    bool batch = false;
     int length = 0;
     bool prepare_only = false;
 };
@@ -17,13 +18,16 @@ static int image_prefix_length(const httplib::Request & request, const json & me
     if (!root || !*root || images.size() != 1 || messages.empty() ||
         request.get_header_value("X-Ruby-Skill") != "image-analysis" ||
         request.get_header_value("X-Ruby-Stage") != "main") return 0;
-    if (request.has_header("X-Ruby-Cache-Profile") &&
-        request.get_header_value("X-Ruby-Cache-Profile") != "composition-pose") return 0;
-    std::ifstream registry("/ruby-profiles/image-analysis/kv-cache.json");
+    const auto name = request.has_header("X-Ruby-Cache-Profile")
+        ? request.get_header_value("X-Ruby-Cache-Profile") : "composition-pose";
+    profile.batch = name == "composition-pose-batch";
+    if (!profile.batch && name != "composition-pose") return 0;
+    std::ifstream registry(profile.batch ? "/ruby-profiles/image-analysis/kv-cache-batch.json"
+                                         : "/ruby-profiles/image-analysis/kv-cache.json");
     if (!registry) return 0;
     const auto spec = json::parse(registry, nullptr, false);
     if (!spec.is_object() || spec.value("skill", json()) != "image-analysis" ||
-        spec.value("stage", json()) != "main" || spec.value("profile", json()) != "composition-pose" ||
+        spec.value("stage", json()) != "main" || spec.value("profile", json()) != name ||
         spec.value("source", json()) != "analyze_folder.staged_prompt" ||
         spec.value("boundary", json()) != "\nHints:\n" ||
         spec.value("starts_with", json()) != "[image-analysis:composition+pose]\n") return 0;
@@ -91,7 +95,8 @@ public:
         }
         if (size > (768ULL << 20)) return false;
         const auto key = hash.finish();
-        const auto dir = std::filesystem::path(getenv("G9_IMAGE_CACHE_DIR")) / "image-analysis" / "composition-pose";
+        const auto dir = std::filesystem::path(getenv("G9_IMAGE_CACHE_DIR")) / "image-analysis" /
+                         (profile.batch ? "composition-pose-batch" : "composition-pose");
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         if (ec) return false;
@@ -116,7 +121,7 @@ public:
                 if (profile.prepare_only) throw std::runtime_error("image prefix save failed");
                 return true;
             }
-            // The profile owns a single generation. Publish before retiring old snapshots.
+            // Each profile owns its own generation. Publish before retiring old snapshots.
             for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
                 const auto & old = it->path();
                 const auto stem = old.stem().string();

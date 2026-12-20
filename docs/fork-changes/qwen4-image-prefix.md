@@ -1,6 +1,6 @@
 # Persistent staged image analysis prefix
 
-The server supports a single Qwen4 image-analysis snapshot in the one-slot
+The server supports two independent Qwen4 image-analysis snapshots in the one-slot
 device-KV configuration with an explicit `G9_PLE` file and MTP disabled.
 DFlash2 can serve ordinary text requests between analyses.
 `G9_IMAGE_CACHE_DIR` is a startup setting. Leaving it unset disables the
@@ -23,7 +23,7 @@ Insert `"${cache_args[@]}"` before the image name in the Docker command.
 Keep the model and binary mounts read-only. The CLI verifies the writable
 NVMe mount, creates the dedicated data directory and binds the registered
 skill directory read-only under `/ruby-profiles/image-analysis`.
-The OpenCode attachment plugin must be loaded in the CLI process.
+For chat only, the OpenCode attachment plugin must be loaded in the CLI process.
 Use the same OpenCode provider, working directory and enabled tools for
 preparation and analysis.
 
@@ -46,7 +46,13 @@ can confirm token compatibility.
 
 ## Registration and restoration
 
-The supported file is local-llm/comfyui-local/image-analysis/kv-cache.json.
+For direct folder analysis use `--update --profile composition-pose-batch`.
+The direct client sends X-Ruby-Cache-Profile set to composition-pose-batch
+and uses kv-cache-batch.json in the same mount. It requires no OpenCode.
+Each profile keeps one generation in its own directory under image-analysis.
+Omitting the header selects chat. The remainder describes the chat profile.
+
+The chat definition is local-llm/comfyui-local/image-analysis/kv-cache.json.
 
 ```json
 {
