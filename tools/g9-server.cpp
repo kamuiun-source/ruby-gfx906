@@ -20,6 +20,7 @@
 #include <nlohmann/json.hpp>
 #include "chat.h"
 #include "g9-qwen4-tools.h"
+#include "g9-qwen4-thinking.h"
 #include "common.h"
 #include "gguf_file.h"
 #include "config.h"
@@ -250,7 +251,8 @@ private:
         if (S.done) return false;
         if (j.cancel) { out.finish = "cancelled"; S.done = true; return false; }
         if (tx->is_eog(t)) { out.finish = "stop"; S.done = true; return false; }
-        out.text += j.r.qwen4_tools ? qwen4_tool_piece(*tx, t) : tx->piece(t);
+        out.text += j.r.qwen4_tools ? qwen4_tool_piece(*tx, t) :
+                    mc_.qwen.qwen4 ? qwen4_reasoning_piece(*tx, t) : tx->piece(t);
         ++out.n_gen;
         for (auto & s : j.r.stop) {
             const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
@@ -305,6 +307,7 @@ private:
         return t;
     }
 
+#include "g9-server-dflash2-sampling.inc"
 #include "g9-server-dflash2.inc"
 
     // a request on slot s: prefix reuse / checkpoint, prefill, the first token
@@ -324,7 +327,7 @@ private:
         const hipStream_t st = m.stream();
         const int E = mc_.qwen.n_embd, NM = Qwen35::NMAX;
         auto t0 = clk::now();
-        S.dflash = drafter_ && j.r.imgs.empty() && j.r.sp.temp <= 0.f;
+        S.dflash = drafter_ && use_dflash_sampling(j.r);
         if (S.dflash) { start_dflash(S, t0); return; }
         if (drafter_) drafter_->discard_prefix();
         // ---- prefix reuse

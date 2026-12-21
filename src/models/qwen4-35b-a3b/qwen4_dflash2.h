@@ -11,6 +11,7 @@ namespace g9 {
 class GGUFFile;
 class Qwen35;
 class Text;
+class Sampler;
 
 struct DFlash2Options {
     std::string path;
@@ -37,7 +38,7 @@ public:
         int accepted = 0;
         int32_t next = -1;
     };
-    Verification verify(int32_t anchor, int count);
+    Verification verify(int32_t anchor, int count, Sampler * sampler = nullptr);
     int depth() const;
 
 private:

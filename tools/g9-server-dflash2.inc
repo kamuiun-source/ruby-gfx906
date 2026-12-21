@@ -38,8 +38,7 @@
         model.commit(1);
         drafter_->inject(model.n_past());
         slot.cur = job.T;
-        float value;
-        model.topk_rows(model.logits_n(0), 0, 1, 1, &slot.y, &value);
+        dflash_first(slot);
         slot.t1 = clk::now();
         job.out.t_prompt = std::chrono::duration<double>(slot.t1 - start).count();
         emit(slot, slot.y);
@@ -48,7 +47,7 @@
     void dflash_cycle(Slot & slot) {
         GenOut & out = slot.job->out;
         const int count = std::min(drafter_->depth(), slot.max_new - out.n_gen);
-        const auto block = drafter_->verify(slot.y, count);
+        const auto block = drafter_->verify(slot.y, count, slot.smp.get());
         slot.cur.push_back(slot.y);
         slot.cur.insert(slot.cur.end(), block.drafts.begin(), block.drafts.begin() + block.accepted);
         ++out.cycles;

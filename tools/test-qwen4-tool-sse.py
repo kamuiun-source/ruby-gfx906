@@ -27,7 +27,7 @@ def stream(base_url, payload):
     raise RuntimeError("Missing SSE terminator")
 
 
-def check(base_url, model, choice):
+def check(base_url, model, choice, overrides=None):
     tools = [{
         "type": "function",
         "function": {
@@ -46,6 +46,7 @@ def check(base_url, model, choice):
                    "After the lookup succeeds, answer with the exact confirmation code and do not call it again.",
     }
     settings = {"model": model, "stream": True, "temperature": 0, "max_tokens": 160, "tools": tools}
+    settings.update(overrides or {})
     call_id = name = None
     fragments = []
     finish = None

@@ -297,7 +297,9 @@ int Qwen4DFlash2::draft(int32_t anchor, int limit, int32_t * output) {
     return proposed;
 }
 
-Qwen4DFlash2::Verification Qwen4DFlash2::verify(int32_t anchor, int count) {
+#include "qwen4_dflash2_sampling.inc"
+
+Qwen4DFlash2::Verification Qwen4DFlash2::verify(int32_t anchor, int count, Sampler * sampler) {
     auto & d = *impl_;
     if (!d.target || count < 1 || count > d.depth ||
         d.target->n_past() != d.next_pos || d.next_pos + count >= d.target->n_ctx())
@@ -309,6 +311,11 @@ Qwen4DFlash2::Verification Qwen4DFlash2::verify(int32_t anchor, int count) {
     tokens[0] = anchor;
     std::copy_n(result.drafts.begin(), result.count, tokens.begin() + 1);
     d.target->dflash_forward_n(tokens.data(), result.count + 1);
+    if (sampler) {
+        dflash_sample_rows(*d.target, *sampler, result);
+        d.target->commit(result.accepted + 1);
+        return result;
+    }
     d.target->topk_rows(d.target->logits_n(0), d.vocab, result.count + 1, 1, winners.data(), scores.data());
     while (result.accepted < result.count && result.drafts[result.accepted] == winners[result.accepted])
         ++result.accepted;
