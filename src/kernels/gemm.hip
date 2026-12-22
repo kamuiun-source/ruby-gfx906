@@ -939,6 +939,8 @@ __global__ void k_mmq_red(const float * __restrict__ part, int ks, int N, int T,
     so.y[jj][(int64_t) t * (so.c0[jj + 1] - so.c0[jj]) + (n - so.c0[jj])] = s;
 }
 
+#include "mmq_pf.inc"   // G9_PF_MMQ: k_mmq<1, true, true> with the next k-slice in flight
+
 // V3: wr [N][nsb + 1] from wsd [N][nsb]: wr[s] = D'(s - 1) / D'(s) (wr[0] = 1), wr[nsb] = D'(nsb - 1); D' = the last
 // nonzero D (zero superblocks have zero sub-scales, so any D' works for them)
 __global__ void k_wr(const float * __restrict__ wsd, float * __restrict__ wr, int N, int nsb) {
@@ -1138,16 +1140,33 @@ void f32_to_f16(const float * x, void * y, int64_t n, hipStream_t s) {
 #define G9_RB(x) do { rocblas_status e_ = (x); if (e_ != rocblas_status_success) \
     throw std::runtime_error(std::string("rocblas: ") + rocblas_status_to_string(e_) + " at " #x); } while (0)
 
-Gemm::Gemm(hipStream_t s) : st_(s) {
+hipStream_t stream_own_queue(int n) {
+    int dev = 0, cu = 60;
+    G9_CK(hipGetDevice(&dev));
+    G9_CK(hipDeviceGetAttribute(&cu, hipDeviceAttributeMultiprocessorCount, dev));
+    if (n <= 0 || n > cu) n = cu;
+    uint32_t mk[2] = {0, 0};   // bit i: CU i in the driver's order, round robin over the shader engines
+    for (int i = 0; i < n && i < 64; ++i) mk[i / 32] |= 1u << (i % 32);
+    hipStream_t s = nullptr;
+    G9_CK(hipExtStreamCreateWithCUMask(&s, 2, mk));
+    return s;
+}
+
+Gemm::Gemm(hipStream_t s, bool own_queue) : st_(s) {
     rocblas_handle h;
     G9_RB(rocblas_create_handle(&h));
     G9_RB(rocblas_set_stream(h, s));
     h_ = h;
     prof_ = getenv("G9_GEMM_PROF") != nullptr;
     pipe_ = getenv("G9_GEMM_SYNC") == nullptr && !prof_;
-    G9_CK(hipStreamCreateWithFlags(&sdq_, hipStreamNonBlocking));
+    { if (own_queue) sdq_ = stream_own_queue(0); else G9_CK(hipStreamCreateWithFlags(&sdq_, hipStreamNonBlocking)); }
     for (int i = 0; i < 2; ++i) { G9_CK(hipEventCreateWithFlags(&ev_dq_[i], hipEventDisableTiming)); G9_CK(hipEventCreateWithFlags(&ev_mm_[i], hipEventDisableTiming)); }
 }
+void Gemm::set_stream(hipStream_t s) {
+    st_ = s;
+    if (h_ && rocblas_set_stream((rocblas_handle) h_, s) != rocblas_status_success) throw std::runtime_error("gemm: rocblas_set_stream");
+}
+
 Gemm::~Gemm() {
     if (h_) rocblas_destroy_handle((rocblas_handle) h_);
     for (int i = 0; i < 2; ++i) { (void) hipEventDestroy(ev_dq_[i]); (void) hipEventDestroy(ev_mm_[i]); }
@@ -1231,11 +1250,13 @@ void Gemm::run(const DevMat & W, const float * x, int64_t ldx, float * out, int6
     run_multi(&w1, 1, x, ldx, &out, nt);
 }
 
+static bool gemm_i8on() { static const bool v = !(getenv("G9_GEMM_I8") && !strcmp(getenv("G9_GEMM_I8"), "0")); return v; }
+bool Gemm::int8_path(const DevMat & W) { return gemm_i8on() && W.L.K % 128 == 0 && dq8_supported(W.L.type); }
+
 void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t ldx, float * const * out, int nt) {
     if (nw < 1 || nw > 4) throw std::runtime_error("gemm: 1 .. 4 matrices");
     Grp g; g.n = nw;
-    static const bool i8on = !(getenv("G9_GEMM_I8") && !strcmp(getenv("G9_GEMM_I8"), "0"));
-    g.i8 = i8on && W[0]->L.K % 128 == 0;
+    g.i8 = gemm_i8on() && W[0]->L.K % 128 == 0;
     for (int j = 0; j < nw; ++j) {
         g.w[j] = W[j];
         if (W[j]->L.K != W[0]->L.K) throw std::runtime_error("gemm: K differs in a group");
@@ -1261,6 +1282,7 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
     static const bool notrans = getenv("G9_GEMM_NT") != nullptr;   // weights [N][K] (T, N GEMM) instead of [K][N] (N, N)
     if (f32out && nw > 1) throw std::runtime_error("gemm: G9_GEMM_OUT=f32 with a group");
     if (g.i8) { run_i8(g, x, ldx, out, nt); return; }
+    if (xjoin) throw std::runtime_error("gemm: a split input needs the int8 path");
     grow(xh_, (size_t) nt * K * 2, st_);
     if (!f32out) grow(oh_, (size_t) nt * N * 2, st_);
     hipEvent_t e0 = nullptr, e1 = nullptr, e2 = nullptr;
@@ -1324,6 +1346,16 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
     hipEvent_t e0 = nullptr, e1 = nullptr, e2 = nullptr;
     if (prof_) { G9_CK(hipEventCreate(&e0)); G9_CK(hipEventCreate(&e1)); G9_CK(hipEventCreate(&e2)); G9_CK(hipEventRecord(e0, st_)); }
     const int64_t nb = (int64_t) nt * (K / 32);
+    if (xjoin) {
+        grow(qh_, (xqb + xdb + xsb) / 2 + 64, st_);
+        int8_t * hq = qh_.as<int8_t>();
+        float * hd = (float *) (hq + xqb / 2), * hs = (float *) ((uint8_t *) hd + xdb / 2);
+        k_qx<<<(unsigned) ((nb / 2 + 255) / 256), 256, 0, st_>>>(x, K / 2, K / 2, nb / 2, hq, hd, g.mn ? hs : nullptr);
+        const int nr = (int) (nt * (K / 2 / xj_kd));
+        xjoin(hq, xq, xj_kd / 4, nr);
+        xjoin(hd, xd, xj_kd / 32, nr);
+        if (g.mn) xjoin(hs, xs, xj_kd / 16, nr);
+    } else
     k_qx<<<(unsigned) ((nb + 255) / 256), 256, 0, st_>>>(x, ldx, K, nb, xq, xd, g.mn ? xs : nullptr);
     const int i = pos_++;
     cur_.push_back(g);
@@ -1364,10 +1396,13 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         static const int ks_env = getenv("G9_GEMM_KS") ? atoi(getenv("G9_GEMM_KS")) : -1;
         static int slots = 0;
         if (!slots) { int dev = 0, cu = 60; (void) hipGetDevice(&dev); (void) hipDeviceGetAttribute(&cu, hipDeviceAttributeMultiprocessorCount, dev); slots = 2 * cu; }
-        const int nsl = (int) (K / 128), tk = tune_get(TUNE_GKS, g.w[0]->L.type, N, K);
+        int64_t Nf = 0;   // the whole matrices' rows (row split: a cut one sums in the same order)
+        for (int j = 0; j < g.n; ++j) Nf += g.w[j]->L.Nf();
+        const int64_t gf = (Nf + 127) / 128;
+        const int nsl = (int) (K / 128), tk = tune_get(TUNE_GKS, g.w[0]->L.type, Nf, K);
         if (tk >= 1) ks = tk;
         else if (ks_env >= 1) ks = ks_env;
-        else while ((int64_t) gx * gy * ks < 2 * slots && ks < 16 && nsl / (2 * ks) >= 2) ks *= 2;
+        else while (gf * gy * ks < 2 * slots && ks < 16 && nsl / (2 * ks) >= 2) ks *= 2;
         ks = std::max(1, std::min(ks, std::min(nsl, 16)));
         if (ks > 1) { const int spl = (nsl + ks - 1) / ks; kc = spl * 128; ks = (nsl + spl - 1) / spl; }
     }
@@ -1380,7 +1415,12 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         if (ld) k_mmq3<true><<<gr, 256, 0, st_>>>(wq, wsi, wr, xq, xd, so, (int) N, (int) K, nt, swz);
         else k_mmq3<false><<<gr, 256, 0, st_>>>(wq, wsi, wr, xq, xd, so, (int) N, (int) K, nt, swz);
     } else if (g.q8v) {
-        k_mmq<1, true, true><<<grk, 256, 0, st_>>>(nullptr, nullptr, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
+        static const bool pfon = !(getenv("G9_PF_MMQ") && !strcmp(getenv("G9_PF_MMQ"), "0"));   // next k-slice in flight
+        bool pf = pfon && (int64_t) nt * K < ((int64_t) 1 << 31);   // k_mmq_pf: 32-bit offsets, one matrix a 128-row tile
+        for (int j = 0; j < g.n && pf; ++j)
+            pf = q8.c0[j] % 128 == 0 && (uint64_t) q8.rg_bytes[j] * (uint64_t) ((g.w[j]->L.N + 63) / 64) < ((uint64_t) 1 << 32);
+        if (pf) k_mmq_pf<<<grk, 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
+        else k_mmq<1, true, true><<<grk, 256, 0, st_>>>(nullptr, nullptr, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
     } else if (g.sp == 2) {
         if (ld) k_mmq<2, true><<<grk, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
         else k_mmq<2, false><<<grk, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
@@ -1447,8 +1487,7 @@ __global__ void k_attn_gate(const float * __restrict__ O, const float * __restri
     if (i >= (int64_t) rows * hd) return;
     const int r = (int) (i / hd), d = (int) (i % hd), tk = t0 + r / G, j = r % G;
     const int64_t o = ((int64_t) tk * n_head + g * G + j) * hd + d;
-    const float gg = gate[o];
-    ao[o] = O[i] * (1.0f / (1.0f + expf(-gg)));
+    ao[o] = gate ? O[i] * (1.0f / (1.0f + expf(-gate[o]))) : O[i];   // no gate (plain attention): the output as is
 }
 
 void Gemm::attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,

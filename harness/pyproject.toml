@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ruby-harness"
+dynamic = ["version"]
+description = "A small terminal chat with tools for any OpenAI-compatible server or the Anthropic API; best with Ruby."
+readme = "README.md"
+requires-python = ">=3.8"
+license = {text = "MIT"}
+dependencies = []
+classifiers = [
+    "Environment :: Console",
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+]
+
+[project.scripts]
+ruby-harness = "ruby_harness.cli:main"
+
+[tool.setuptools]
+packages = ["ruby_harness"]
+
+[tool.setuptools.dynamic]
+version = {attr = "ruby_harness.__version__"}
+
+[tool.setuptools.package-data]
+ruby_harness = ["ruby-gem.ans"]

@@ -1,0 +1,273 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/banner-dark.svg">
+    <img alt="Ruby: fast LLM inference for AMD gfx906 GPUs" src="assets/brand/banner-light.svg" width="100%">
+  </picture>
+</p>
+
+<h3 align="center">An LLM inference engine for AMD gfx906 GPUs (MI50, MI60, Radeon VII).</h3>
+
+<p align="center">
+  <a href="docs/quickstart.md"><b>Quickstart</b></a> · <a href="#speed">Speed</a> ·
+  <a href="docs/architecture.md">Architecture</a> · <a href="docs/env.md">Settings</a> ·
+  <a href="https://github.com/G0ldd1/ruby-gfx906/discussions">Discussions</a>
+</p>
+
+<p align="center">
+  <img alt="v1.1" src="https://img.shields.io/badge/release-v1.1-d4143f">
+  <img alt="gfx906" src="https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d4143f">
+  <img alt="ROCm 7.14" src="https://img.shields.io/badge/ROCm-7.14-informational">
+  <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-MI50%2032%20GB-success">
+  <a href="LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-blue"></a>
+  <a href="https://ko-fi.com/g0ldd1"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/Ko--fi-support%20Ruby-ff5e5b?logo=ko-fi&logoColor=white"></a>
+</p>
+
+---
+
+Ruby runs GGUF models on gfx906 with its own GPU kernels: native-quant matvecs, int8 prefill GEMMs, fused Gated
+DeltaNet layers, split-K attention and MTP speculative decoding. It repacks the weights losslessly at load and serves
+an OpenAI-compatible API.
+
+Every kernel is checked against llama.cpp on the same file with a KLD gate, at short context and at 128K
+([results](models/README.md#quality)).
+
+<a href="models/qwen4-35b-a3b/README.md">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/qwen4-dark.svg">
+    <img alt="New in v1.1: Qwen4-35B-A3B on one MI50. 161 tok/s decode with MTP (2.7x llama.cpp), 127 without (2.1x), 1718 tok/s prefill (1.5x). MTP is lossless, quality matches llama.cpp, more Qwen4 quants coming soon." src="assets/qwen4-light.svg" width="100%">
+  </picture>
+</a>
+
+**Qwen4-35B-A3B** is new in v1.1. On one MI50 32 GB (UD-Q4_K_XL, measured in the same session as llama.cpp
+15dd330): 161 tok/s decode with MTP, 2.7x llama.cpp; 127 tok/s without MTP, 2.1x; 1718 tok/s prefill (pp512),
+1.5x. This release supports the UD-Q4_K_XL file; more Qwen4 quants are coming soon. Details:
+[Qwen4-35B-A3B](models/qwen4-35b-a3b/README.md).
+
+## Speed
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="bench/charts/headline-dark.svg">
+  <img alt="Ruby vs llama.cpp, decode and prefill speed, same session" src="bench/charts/headline-light.svg" width="100%">
+</picture>
+
+One Instinct MI50 32 GB, both engines measured in the same session on the same GGUF file, cool GPU, 190 W cap.
+
+| Model | Test | Ruby | llama.cpp | Speed-up | Compared with | Details |
+|---|---|--:|--:|--:|---|---|
+| **Qwen4-35B-A3B** UD-Q4_K_XL | Decode | 127.2 tok/s | 59.9 tok/s | **2.12×** | upstream llama.cpp | [qwen4-35b-a3b](models/qwen4-35b-a3b) |
+| **Qwen4-35B-A3B** UD-Q4_K_XL | Decode with MTP | 160.9 tok/s | 59.9 tok/s | **2.68×** | upstream llama.cpp | [qwen4-35b-a3b](models/qwen4-35b-a3b) |
+| **Qwen4-35B-A3B** UD-Q4_K_XL | Prefill, 512 tokens | 1718 tok/s | 1150 tok/s | **1.49×** | upstream llama.cpp | [qwen4-35b-a3b](models/qwen4-35b-a3b) |
+| **Qwen3.8-27B** UD-IQ3_XXS | Decode | 38.9 tok/s | 30.3 tok/s | **1.28×** | llama.cpp-gfx906 | [qwen3.8-27b](models/qwen3.8-27b) |
+| **Qwen3.8-27B** UD-IQ3_XXS | Decode with MTP | 57.6 tok/s | 30.3 tok/s | **1.90×** | llama.cpp-gfx906 | [qwen3.8-27b](models/qwen3.8-27b) |
+| **Qwen3.8-27B** UD-IQ3_XXS | Prefill, 512 tokens | 336 tok/s | 235 tok/s | **1.43×** | llama.cpp-gfx906 | [qwen3.8-27b](models/qwen3.8-27b) |
+| **Qwen3.8-27B** UD-IQ3_XXS | Prefill, 8K tokens (sustained) | 289 tok/s | 193 tok/s | **1.50×** | llama.cpp-gfx906 | [qwen3.8-27b](models/qwen3.8-27b) |
+| **Inkling 2 Mini** UD-Q4_K_XL | Decode | 84.1 tok/s | 28.1 tok/s | **2.99×** | upstream llama.cpp | [inkling-2-mini](models/inkling-2-mini) |
+| **Inkling 2 Mini** UD-Q4_K_XL | Prefill, 1.5K tokens | 691 tok/s | 445 tok/s | **1.55×** | upstream llama.cpp | [inkling-2-mini](models/inkling-2-mini) |
+
+llama.cpp-gfx906 is llama.cpp with the gfx906 kernels from [mi50-playground](https://github.com/G0ldd1/mi50-playground).
+Its MTP drafts nothing on this Qwen file, so its plain decode is the comparison. MTP speed depends on the text: the
+number above is a prose prompt; a code prompt gives 55.1. Each model folder has the logs and the scripts to
+reproduce these numbers; every run over time, with its commit and notes, is in [bench/](bench/README.md).
+
+## What's in v1.1
+
+- **Models:** Qwen4-35B-A3B (new in v1.1: text and MTP, UD-Q4_K_XL, one request at a time), Qwen3.8-27B (text and
+  images) and Inkling 2 Mini (text; for images use [mi50-playground](https://github.com/G0ldd1/mi50-playground) for
+  now), plus [7 tested fine-tunes](docs/fine-tunes.md) of the two
+- **Speculative decoding:** MTP, lossless (the output is what the model would pick anyway)
+- **Server:** OpenAI-compatible, streaming, tool calls, thinking
+- **Context:** up to 262K, with an f16 or q8_0 KV cache
+- **Fit check:** Ruby checks that the model fits before it loads, picks the largest context that does, and says
+  what to change when something doesn't
+- **Docker:** a prebuilt image with a ROCm that still supports gfx906, so the host needs only the `amdgpu` driver
+
+## Quickstart
+
+```bash
+docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
+docker run --rm -it --device=/dev/kfd --device=/dev/dri --group-add video \
+  --group-add $(getent group render | cut -d: -f3) --security-opt seccomp=unconfined \
+  -p 127.0.0.1:8080:8080 -v ~/models:/models -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf ghcr.io/g0ldd1/ruby-gfx906:latest
+```
+
+For Qwen4-35B-A3B, put both parts of the file in `~/models` and set `MODEL` to the first
+(`Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`); it needs about 12 GB of free system RAM besides the GPU.
+
+Then point any OpenAI client at `http://127.0.0.1:8080/v1`. The prebuilt image runs on any x86-64 CPU with AVX. To
+tune the CPU side (tokenizer, sampler, image encoder) for your own CPU, build it instead: `docker build -t ruby .` in
+a clone of this repo, then use `ruby` as the image name. [docs/quickstart.md](docs/quickstart.md) goes from a
+fresh machine to a running server, and [docs/clients.md](docs/clients.md) covers Open WebUI, SillyTavern, pi and the
+OpenAI SDK.
+
+Native build, with a ROCm whose rocBLAS includes gfx906 (CMake 3.21 or newer):
+
+```bash
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/opt/rocm \
+  -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++
+ninja -C build g9-server
+build/bin/g9-server Qwen3.8-27B-UD-IQ3_XXS.gguf --mtp 1
+```
+
+**Hardware:** developed and tested on an Instinct MI50 32 GB. A 16 GB card runs Qwen3.8-27B at IQ3_XXS with about
+38K of context (`--kv q8_0`; checked with a simulated 16 GB limit). Other gfx906 cards should work but are untested.
+
+## What's next
+
+**Multi-GPU support is coming soon.** A second card is on its way for development and testing, so Ruby can split a
+model across several gfx906 cards: bigger models and quants, and more context. Follow it in
+[Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions).
+
+**Several requests at once for Inkling and Qwen4 is coming too.** Qwen3.8 already decodes up to 4 requests
+together (`SLOTS`); Inkling serves one at a time for now and queues the rest, and Qwen4 needs `SLOTS` unset or 1.
+
+More Qwen4-35B-A3B quants come next, then the Qwen3.5-9B family. Also planned: cheaper MTP (one weight read for several
+tokens), n-gram drafting, faster Qwen prefill, and the image encoder on the GPU (v1.0 encodes images on the CPU, a
+few seconds an image).
+
+## How it works
+
+Ruby repacks the GGUF weights at load, runs decode, prefill and MTP on its own gfx906 kernels, and serves the
+result over an OpenAI-compatible API. [How Ruby runs a model](docs/architecture.md) has the diagram and a map of the
+code.
+
+## Help and feedback
+
+Ruby is a one-person project. If it's useful to you, please star it and share it with anyone running MI50s or other
+gfx906 cards; that's the best way to help it improve.
+
+Sorry if something doesn't work for you. If you get stuck, hit a bug, or see numbers that don't match, please
+[open an issue](https://github.com/G0ldd1/ruby-gfx906/issues). Every report helps, and I read them all. Questions,
+results from your own card and model requests go in [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions).
+
+- [Troubleshooting](docs/troubleshooting.md): GPU not found, out of memory, model won't load, server unreachable,
+  slow speed.
+- [FAQ](docs/faq.md): which file to download, other GPUs, several GPUs, RAM offload, fine-tunes, apps.
+- [Security](SECURITY.md): API key, binding, and how to report a vulnerability.
+
+If Ruby saves you time or money, you can [support it on Ko-fi](https://ko-fi.com/g0ldd1).
+
+## Credits
+
+Ruby vendors [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) for CPU-side code: the GGUF reader,
+tokenizer, chat templates, sampler and image encoder ([details](third_party/README.md)). The GPU kernels are Ruby's
+own, built on ggml's quant formats; the decode matvec in `src/kernels/mv_row.inc` is ported from
+[mi50-playground](https://github.com/G0ldd1/mi50-playground) and keeps the ggml MIT notice.
+
+## Licence
+
+[MIT](LICENSE)
+# FAQ
+
+Something broken? See [troubleshooting](troubleshooting.md) first.
+
+- [Which model file should I download?](#which-model-file-should-i-download)
+- [Does it work on my GPU?](#does-it-work-on-my-gpu)
+- [Can I use two or more GPUs?](#can-i-use-two-or-more-gpus)
+- [Can it offload to system RAM?](#can-it-offload-to-system-ram)
+- [Which apps work with it?](#which-apps-work-with-it)
+- [Will my fine-tune work?](#will-my-fine-tune-work)
+- [Docker or native?](#docker-or-native)
+- [How were the numbers measured?](#how-were-the-numbers-measured)
+- [How does it compare with llama.cpp?](#how-does-it-compare-with-llamacpp)
+
+## Which model file should I download?
+
+| Card | Model | File |
+|---|---|---|
+| 32 GB | **Qwen4-35B-A3B** | UD-Q4_K_XL, both parts (36 GB on disk: 24.5 GB goes on the GPU, the 11.5 GB of per-layer embeddings stay in system RAM) from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF): 161 tok/s decode with MTP, 2.7x llama.cpp |
+| 16 GB | Qwen3.8-27B | `Qwen3.8-27B-UD-IQ3_XXS.gguf` (11 GB) from [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF), with `--kv q8_0` |
+| 32 GB | Qwen3.8-27B | The same UD-IQ3_XXS, or Q4_K_M (16.6 GB) for a little more quality |
+| 32 GB | Inkling 2 Mini | UD-Q4_K_XL (17.6 GB) |
+
+- UD-IQ3_XXS is the file most numbers in this repo use, and it includes the MTP head that makes decoding faster.
+- On a 16 GB card, UD-IQ2_S (8.4 GB) leaves room for more context, at some cost in quality.
+  [Troubleshooting](troubleshooting.md#16-gb-and-32-gb-cards) has the context that fits each one.
+- For images with Qwen3.8-27B, also download the vision projector (`mmproj-Qwen3.8-27B-BF16.gguf`) and pass it
+  with `--mmproj` (Docker: `MMPROJ`).
+- To check a file before you load it, run `g9-info MODEL.gguf`. It shows the architecture, whether the MTP head is
+  there, and any matrix in a quant type Ruby can't run.
+
+## Does it work on my GPU?
+
+Only on gfx906: Instinct MI50 and MI60, Radeon VII, Radeon Pro VII. Ruby's GPU code is written for this one chip,
+so other AMD GPUs (RDNA, CDNA 2/3, gfx908 and newer) and NVIDIA GPUs won't run it. For those, use llama.cpp.
+
+Ruby is developed and tested on an Instinct MI50 32 GB. The MI60, Radeon VII and Radeon Pro VII have the same chip,
+but haven't been tested. Results from those cards are welcome in
+[Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions).
+
+## Can I use two or more GPUs?
+
+Not for one model. Ruby has no layer or tensor split: one process uses one GPU, and the whole model has to fit on
+it. To pick the card in a machine with several, the standard ROCm variable `HIP_VISIBLE_DEVICES` should work, but
+this hasn't been tested. llama.cpp can split a model across cards.
+
+## Can it offload to system RAM?
+
+No. The weights, the KV cache and the work buffers all stay on the GPU. Decoding reads every weight once a token,
+and PCIe is far slower than the card's memory, so offloading would cost most of the speed. Ruby checks the model
+fits before it loads and tells you what to change if it doesn't. If you need offload, llama.cpp has it.
+
+## Which apps work with it?
+
+Any app that speaks the OpenAI chat API. Point it at `http://127.0.0.1:8080/v1`.
+[docs/clients.md](clients.md) has tested settings for Open WebUI, SillyTavern, pi and the OpenAI SDK, and lists the
+parts of the API that aren't there.
+
+## Will my fine-tune work?
+
+Any GGUF of a Qwen3.8-27B or Inkling 2 Mini fine-tune should work, as long as it keeps the architecture and uses
+quant types Ruby supports. `g9-info MODEL.gguf` checks both. Fine-tunes measured so far are in
+[bench/README.md](../bench/README.md), for example Caveling 2 Mini and a Huihui Qwen3.8-27B Q4_K_M.
+
+Qwen4-35B-A3B needs a 32 GB card; more of its quants are coming soon. Other architectures, including other Qwen
+sizes, are not supported in v1.1.
+
+A compatibility checker that tells you whether a file works, and how its output compares with llama.cpp, is coming
+soon.
+
+## Docker or native?
+
+Docker, unless you already have a ROCm with gfx906 support. Official ROCm has dropped gfx906; the Docker image
+brings a community ROCm 7.14 build that still has it, so the host only needs the `amdgpu` driver.
+[docs/quickstart.md](quickstart.md) has the steps. A prebuilt image is on GHCR
+(`docker pull ghcr.io/g0ldd1/ruby-gfx906:latest`); building it yourself tunes the CPU side for your own CPU.
+
+Ruby is developed on Linux. Windows and WSL are untested.
+
+## How were the numbers measured?
+
+Every result is a row in [bench/results.csv](../bench/results.csv): the date, the commit, the file, the power cap,
+the KLD against llama.cpp, and a llama.cpp baseline measured the same day on the same file.
+[bench/README.md](../bench/README.md) has the tables and the method: an idle GPU, a cool-down, one warm-up run,
+then two measured runs. [CONTRIBUTING.md](../CONTRIBUTING.md) has the full protocol.
+
+The published speeds come from a cool card. A card that runs hot for a long time clocks down; see
+[troubleshooting](troubleshooting.md#it-is-slower-than-expected).
+
+## How does it compare with llama.cpp?
+
+On Qwen4-35B-A3B (UD-Q4_K_XL, one MI50 32 GB, same session as llama.cpp) Ruby decodes at 161 tok/s with MTP, 2.7x
+llama.cpp, and 127 tok/s without, 2.1x; prefill is 1718 tok/s, 1.5x. Ruby loads the same GGUF files. Every kernel has to pass a KLD check against a llama.cpp reference on the same file
+before it ships, so the output should match llama.cpp's closely. The speed-ups are in
+[bench/README.md](../bench/README.md).
+
+Use llama.cpp for other models, other GPUs, several GPUs or CPU offload. Use Ruby for Qwen4-35B-A3B, Qwen3.8-27B or
+Inkling 2 Mini on one gfx906 card.
+# How Ruby runs a model
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="architecture-dark.svg">
+  <img alt="Ruby architecture: load, run on the GPU, serve" src="architecture-light.svg" width="100%">
+</picture>
+
+The diagram is generated by [`assets/brand/make_art.py`](../assets/brand/make_art.py); edit the text there and re-run it.
+
+## Where the code is
+
+| Folder | What it holds |
+|---|---|
+| [`models/`](../models) | One folder a model: results against llama.cpp, the KLD gate, and scripts to reproduce both |
+| [`src/models/`](../src/models) | Each model's forward pass (`qwen3.8-27b/qwen35.hip`, `inkling-2-mini/inkling.hip`) |
+| [`src/kernels/`](../src/kernels) | Shared GPU kernels: decode matvecs for the GGUF quant types, MoE exp

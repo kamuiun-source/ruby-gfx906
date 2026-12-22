@@ -1,0 +1,225 @@
+# Changelog
+
+## 2.2.0
+
+**Inkling 2 Mini.** [@AIndoria](https://github.com/AIndoria) shared work across active chat slots in the router, expert projections and top-k selection ([#40](https://github.com/G0ldd1/ruby-gfx906/pull/40)). Greedy replies matched solo runs at 2, 3, 4 and 8 slots over 64 tokens per slot.
+
+**Experimental models**
+
+- **[Flint 40B](models/flint/README.md)** runs one chat on one card. Thanks to @aberthondeleo for the forward pass and server in [#45](https://github.com/G0ldd1/ruby-gfx906/pull/45). The experimental port missed the accuracy targets and can repeat tool calls.
+- **[Clef-2](models/clef-2/README.md)** scores a list of choices through `/v1/systemone` on one card. Thanks to @tolylee for the [prototype and reference adapter](https://github.com/G0ldd1/ruby-gfx906/discussions/46). This is a decision service, separate from chat.
+
+Ruby packs inputs for dense verification, writes small top-k results directly and combines the last row operations on Qwen4. Overall decode speeds stayed close to 2.1.3.
+
+**Tool calls.** Ruby tokenizes the rendered history together to avoid splitting a tool name differently
+when a client sends it back ([#48](https://github.com/G0ldd1/ruby-gfx906/issues/48), reported by @urani-dev).
+The parser accepts spaces before a closing tool tag, by @aberthondeleo
+([#43](https://github.com/G0ldd1/ruby-gfx906/pull/43)). Requests without `parallel_tool_calls` follow the
+template. The Qwen tool grammar checks required and duplicate arguments for tools with up to eight arguments.
+
+**Thinking.** @aberthondeleo added an optional thinking limit
+([#44](https://github.com/G0ldd1/ruby-gfx906/pull/44)). Ruby also reads Anthropic's `thinking.budget_tokens`
+when the limit is active. Qwen3.5 4B reserves room for structured JSON by default when thinking is on.
+[Settings](docs/clients.md#thinking-budgets)
+
+**Running several chats.** Qwen4 row split lets other slots run between prompt chunks. Qwen3.8-27B
+uses depth 3 with `--mtp auto` and its built-in head. [Qwen3.5 9B and 4B](models/qwen3.5/README.md)
+passed eight-slot tests at 8,192 tokens per slot with a 16 GiB software limit. Both passed image and video checks.
+
+[2.2.0 measurements and limits](bench/2.2.0.md) · [Release notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.0)
+
+## 2.1.3
+
+Faster Qwen4 prompt reading and row split, better handling of long requests and retries, pinned uploads
+and shared verification rows by @AIndoria, and live prefill gauges by @glock2how.
+[Full 2.1.3 notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.1.3)
+
+## 2.1.2
+
+Bug fixes, most of them from the community. The GPU code is the same as in 2.1.1, and so are the replies.
+
+**A stopped reply frees the card at once**, by glock2how ([#31](https://github.com/G0ldd1/ruby-gfx906/pull/31)). When a client
+left while its long prompt was being read, Ruby read the prompt to the end for nobody. It now stops within a second, on
+the OpenAI, Ollama and Anthropic endpoints, and a request that was still waiting is dropped. The chat keeps what it had from before.
+One MI50, Qwen4-35B-A3B, prompts of up to 49K tokens left 0.35 to 1.5 s in: the card is free again after
+0.6 to 0.7 s. Before, it took 26 to 35 s.
+
+**Long chats stay in memory** ([#35](https://github.com/G0ldd1/ruby-gfx906/issues/35), reported by aCarr0t). With the checkpoint
+memory full, Ruby threw away the newest checkpoint instead of the oldest, so a chat could be read again in full on every turn.
+
+**A prompt read that fails no longer spoils the next reply** in the same slot.
+
+**`--kv-host` without the long pauses.** The part of a host KV cache that did not fit the driver's pool of pinned memory could be moved by
+Linux, and the driver stopped the GPU each time. The server now pins that part itself. In Docker this needs `--ulimit memlock=-1`;
+the log says so when it is missing. One MI50, two slots of 256K, 13.3 GB outside the pool,
+while another program kept filling and fragmenting the memory, two runs each of about 170 s: the GPU stood still for 74 s
+of each run before, and for 0.1 s or less now. `G9_KV_HOST_PIN=0`: off.
+
+**The n-gram table can stay in RAM** (`G9_PLE_LOCK=1`, opt-in, Qwen4, 11.5 GB): no prompt waits for the disk again after other
+programs have filled the memory. Also needs `--ulimit memlock=-1`.
+
+**Edits and copies of numbered files** (Qwen4 and Qwen3.8-27B with MTP, same replies), by Bryan Smith
+([#32](https://github.com/G0ldd1/ruby-gfx906/pull/32), reviewed by Tan-Kayon; [#33](https://github.com/G0ldd1/ruby-gfx906/pull/33)): coding agents show files
+with line numbers, which the edit does not repeat. Ruby now finds the copied lines anyway and drafts from them, and long copies are
+checked without the MTP head. One MI50, Qwen4-35B-A3B UD-Q4_K_XL, against 2.1.1 with the other fixes, alternated runs from a cool
+card: edits of numbered files 5 to 13 % faster, other edits 4 %; chat, code and Chinese 1 to 2.5 % slower (the check without the head
+makes copying look faster than it is, so it is picked a little too often; a fix is next). `G9_LOOKUP_STRIP=0`, `G9_LOOKUP_RUN=0`: off.
+
+**Claude Code and dashboards**, by Bryan Smith ([#34](https://github.com/G0ldd1/ruby-gfx906/pull/34)): `/v1/messages` takes `system` and
+`developer` messages, tool references in tool results and `output_config.effort`, and skips Anthropic's server-side tools, which do
+not exist here (the log names them). `GET /slots` shows what each slot is doing, in llama-server's format, and counts up while a
+prompt is read.
+
+## 2.1.1
+
+**One chat on two cards** (`G9_RSPLIT=0,1`, opt-in, Qwen4-35B-A3B): both cards work on every token, and one chat is now
+faster on two cards than on one. Each matrix is cut by its output rows and the halves are exchanged whole, so the replies
+are the one-card replies, byte for byte. Against one card: an 8K prompt read 22 % faster, edits written 23 %
+faster and chat 11 %. See [docs/multi-gpu.md](docs/multi-gpu.md).
+
+**The whole model on each card** (`--cards 0,1` / `G9_CARDS=0,1`, opt-in): requests run on separate cards behind one
+server, so they do not slow each other down.
+
+**One chat on one card, faster** (Qwen4 with MTP, same replies):
+- `--mtp auto` drafts up to 4 tokens with the 12-07 head. The model checks them with fewer passes over the weights: the
+  hyper-connection mixer and attention take one launch each, 5 and 6 columns of a matrix one launch, experts shared by
+  several tokens are read once, and the GDN head is spread over more blocks (`G9_HC_FN`, `G9_ATTN_COLS`, `G9_MV_NC6`, `G9_GDN_COLS`).
+- File edits and rewrites: when the reply repeats an earlier stretch of the chat, the next tokens there are the drafts (up to 7),
+  wherever that measures faster than the MTP head's own drafts. `G9_LOOKUP=0`: off.
+- **A DFlash2 drafter** (`--dflash FILE`, opt-in) works beside the MTP head. It was no faster overall than the MTP head in
+  our tests, so it stays off unless you ask for it.
+
+**Qwen3.8-27B, edits and rewrites faster** (with MTP, same replies): when the reply repeats an earlier stretch of the chat, the next
+tokens there are the drafts, 3, 4 or 7 of them, by how often such copies broke off in this reply; and 5 to 8 tokens are checked in
+fewer passes over the weights. One MI50, `--mtp 3`, against 2.1.0, alternated runs:
+- UD-IQ3_XXS: edits 73.0 -> 83.1 tok/s, rewrites 73.4 -> 81.3, tool calls 74.3 -> 75.8.
+- Q4_K_M: edits 60.9 -> 66.9, rewrites 61.0 -> 64.6, tool calls 61.7 -> 62.8, code 54.2 -> 54.9, chat unchanged (44.7 and 44.9).
+- `G9_LOOKUP=0`, `G9_MV_WIDE=0` and `G9_MV_Q4KN=0` turn the parts off.
+
+**First prompts, up to 6x faster** (Qwen4): when the n-gram table (11.5 GB on disk) is not in RAM, after a restart or on a
+machine with little free memory, its rows were read one page fault at a time. Ruby now asks for a whole prompt's rows ahead.
+One MI50, UD-Q4_K_XL, table out of RAM: an 8K-token prompt 33.8 -> 5.6 s, 28K tokens 55.0 -> 20.6 s, the same replies; about
+as fast as with the table in RAM. `G9_PLE_AHEAD=0`: off.
+
+**Prompts past 2K tokens, faster** (Qwen4, f16 KV, same replies): new attention kernels for reading. One MI50, against the
+old ones on a development build, alternated runs: a 31K prompt 9 % faster, and the turns of 3 subagents at 45K context 14 to
+15 % shorter than without them. `G9_QSA_RD=0`: off. Choosing which blocks to attend to is faster too: a 77K prompt with
+`--kv-host` about 2 % faster (`G9_QSA_SC=0`: off).
+
+**Long pauses: fixed for memory that fits the pinned pool.** When Linux moved pages of Ruby's host buffers, for example while
+another program read large files, the GPU driver stopped all work until they were mapped again, at times for seconds. The
+buffers are now pinned (`HSA_USERPTR_FOR_PAGED_MEM=1`: the old way). Steps over 0.25 s are logged with what they waited for
+(`G9_SLOW_MS`).
+- **Known limit:** all cards and programs share one pool of pinned memory, about half of the RAM. The part of a `--kv-host`
+  cache that does not fit stays movable, and replies can still stop for seconds (the longest in our tests: 16.5 s). The log
+  says when this applies; a smaller context or fewer slots avoids it.
+
+**`--edit-checkpoint` on Inkling with several slots:** it had no effect there. An edited or replaced last message now reuses the
+prompt up to the checkpoint in each slot, by [@AIndoria](https://github.com/AIndoria)
+([#30](https://github.com/G0ldd1/ruby-gfx906/pull/30)).
+
+**Fixed:** with 6 to 8 slots on short chats, batched attention wrote past its scratch buffer.
+
+**Slots, building on 2.1.0's:** a reply goes on while another slot reads its prompt, with MTP. Before, every other slot waited
+for the whole prompt and MTP stayed off while requests shared the card.
+- One MI50, Qwen4-35B-A3B UD-Q4_K_XL, a long reply in one slot and an agent doing 12 short read/write turns in the
+  other (`bench/agent_slots.py`), the 2.1.0 image against this one: the long reply 21 -> 104 tok/s with short chats in VRAM
+  and 21 -> 85 with a 90K-token chat and `--kv-host`; both slots together 40 -> 122 and 41 -> 101; the reply's longest pause
+  4.3 s -> 0.1 s and 12.2 s -> 0.1 s. The agent's turns get longer (2.5 -> 3.1 s and 3.1 -> 3.8 s): the reply no longer stops
+  for them. With a 30K-token chat and three agents: the main chat 9 -> 68 tok/s, an agent's turn 8.1 -> 10.5 s.
+  `G9_DECODE_SHARE` (default 0.5) sets the split.
+- A short question sent while a 100K-token prompt is read: 96 s -> 0.5 s.
+- Every reply equals the same request run alone, greedy and seeded. In 2.1 a later turn of a chat could differ after a
+  turn that had shared the card.
+- **Fixed:** with `--kv-host`, going back to a checkpoint after a long reply could read wrong KV rows and change the
+  text.
+- `G9_SLOT_SCHED=0` brings back 2.1's scheduling.
+
+**Parts of that** (same replies; one MI50, development builds, each with against without it):
+- A prompt is read beside decode, not in turns with it: a second set of buffers on the same weights, on its own stream
+  and 40 of the 60 compute units while other slots write. `bench/agent_slots.py`: 98 -> 104 tok/s with short chats, 83 ->
+  93 with three agents, 85 -> 95 with a 90K-token chat and `--kv-host`; the long reply's longest pause 0.2 s -> 0.05 s. It
+  takes about 1.3 GB more VRAM; without room for it prompts are read in turns as before. `G9_OVERLAP=0`: off.
+- Two replies at once share one MTP pass (a draft each, checked together): 197 -> 238 tok/s in total on short chats, 179
+  -> 196 at 8K tokens. Four and eight slots are unchanged (293 and 349). `G9_MTP_BATCH=0`: off.
+- That pass is now tried for longer before it is judged, so it is not dropped after a few unlucky drafts: two 512-token replies
+  at once, six pairs of mixed prompts, 192 -> 207 tok/s in total in a first round and 170 -> 185 in a second (4 runs each,
+  alternated). `G9_PAIR_TRY=0`: off.
+
+This is a step, not the end: chats that share a card still slow each other down. The goal is a main chat and its subagents each
+running as fast as alone, and that work goes on after this release (drafting with 3 or more chats, shorter waits when several
+chats read prompts).
+
+## 2.1
+
+**v2.1.0:** several chats at once get faster and exact, seeds become reliable, and going back to a chat is instant.
+- **Qwen4-35B-A3B slots:** the router, the GDN head, the hc mixer, the QSA block selection (also with host KV and a
+  q8_0 KV cache) and the indexer cache writes run batched for all slots. One MI50, release image, 190 W: `SLOTS=4`
+  about 285 tok/s total, `SLOTS=8` about 340; every reply equals the same request run alone.
+- **Inkling 2 Mini slots** (`--slots N`, up to 8): per-slot state and one captured decode step a batch size; images
+  work with slots. `SLOTS=4`: 156 tok/s total vs 79 for one chat. Inkling decode is also about 6 % faster (one launch
+  for the q, gate, k and v matvecs, the argmax on the device, top-K on the device for sampled replies).
+- **Seeded sampling** ([#24](https://github.com/G0ldd1/ruby-gfx906/issues/24)): a request with a `seed` gives the same
+  text alone, alongside other requests, or with MTP on or off. A sampled token comes from a draw keyed on the seed
+  and the token's place in the reply, and sampled MTP keeps a draft only when it is that same draw. The text for a
+  given seed differs from 2.0.1's; temperature 0 is unchanged.
+- **`--chat-resume MB`** (`G9_CHAT_RESUME_MB`, opt-in, Qwen): when a slot moves to another conversation, the one it
+  leaves is kept in up to MB of host RAM (KV rows and recurrent state; the server logs the size of each, e.g. about
+  1.4 GB for a 16K-token Qwen3.8-27B chat); going back to it restores it instead of reading it again. A 12K-token
+  Qwen4 chat: 13.4 s -> 0.9 s to the first word. The switching request pays the copy; the oldest conversation goes
+  first when the budget is full. Off with `--kv-host`, a layer or tensor split, and image prompts.
+- **`--sys-checkpoint`** (`G9_SYS_CHECKPOINT`, opt-in, Qwen): a checkpoint where the system prompt and tools end, so a
+  new conversation with the same ones reads only its own messages.
+- **Qwen4 prefill:** experts read 4 tokens' activations behind one wait, and the GDN conv window slides over 8 tokens
+  a block; both bit-exact. pp512 1718 -> 1808 tok/s.
+
+## 2.0
+
+**v2.0.1:** Qwen4-35B-A3B's MTP gets a speculation controller. With the MTP head built into the model file,
+`MTP=auto` now drafts 1 or 2 tokens a step depending on how often recent drafts were accepted, and adds drafts copied
+from the prompt when the reply repeats it (edits, tool calls, rewrites). The text is the same as plain decode. One
+request through the server, one MI50: an edit 169 -> 209 tok/s. With g9-gen: tool calls 170 -> 188, code 164 -> 173,
+proofreading 169 -> 218, chat 140 -> 144. With the separate 12-07 head file (`mtp-Qwen4-35B-A3B-1207-Q8_0.gguf`), the
+file's own settings run, unchanged from 2.0 (see [docs/mtp-head.md](docs/mtp-head.md)). Also:
+- Qwen tool calls: a string argument holding a `</parameter>` line no longer splits the call.
+- `--edit-checkpoint` (opt-in): a client that edits or replaces the last message of a long prompt no longer makes
+  the server read the whole prompt again (a 19K-token Qwen4 prompt: 17.6 s -> 0.24 s). By
+  [@AIndoria](https://github.com/AIndoria) ([#17](https://github.com/G0ldd1/ruby-gfx906/pull/17)).
+- Still images on Inkling 2 Mini (`--mmproj`, `image_url`), by [@AIndoria](https://github.com/AIndoria)
+  ([#21](https://github.com/G0ldd1/ruby-gfx906/pull/21)).
+- Docs from [#22](https://github.com/G0ldd1/ruby-gfx906/issues/22), thanks to @TFas: MTP with shared slots, the
+  server-wide sampling defaults, and PCIe 3.0 x8 does not hold the layer split back.
+
+## 1.1
+
+**v1.1.8:** the Docker image now ships the per-model tune tables (`tune/`); every earlier image ran without them.
+Reported, with the fix, by [@wlatic](https://github.com/wlatic) ([#13](https://github.com/G0ldd1/ruby-gfx906/issues/13)).
+
+**v1.1.7:** Inkling replies no longer end in a literal `<|end_message|>` (v1.1.4 to v1.1.6); fix by
+[@AIndoria](https://github.com/AIndoria).
+
+**v1.1.6 (tool calls):** with tools in a request, a Qwen tool call can now only be written well formed and with a
+tool that exists (a grammar on the sampler, `G9_TOOL_GRAMMAR`); thinking that merely mentions `<tool_call>` no
+longer breaks the reply, and a call that cannot be read to its end is never handed to the client to run.
+
+**v1.1.5:** Qwen4-35B-A3B reads [images](docs/qwen4-vision.md) (`--mmproj`; `G9_VISION_GPU=1` encodes them on
+the GPU), thanks to @kamuiun-source. Long chats no longer time out while the server reads the prompt, Qwen tool calls
+accept Python `True` / `False`, and `GET /` answers like `/health` (for llama-swap); thanks to @andyelka-creator for
+the last two.
+
+**v1.1.4 (fix):** a chat could stop right after the thinking when the model wrote a broken tool call: the reply was
+lost without an error. It now arrives as text and is logged. Qwen tool-call parameters are accepted in any order, and
+the first request after the server starts is no longer slower.
+
+**v1.1.3 (fix):** a streamed reply with tool calls could stop partway with `Invalid diff: now finding less tool
+calls!`, which ended a coding agent's turn. v1.1.3 fixes it.
+
+**v1.1.2 (fix):** with thinking on (the default), the server put Qwen4's whole reply in the reasoning and its tool
+calls never arrived as tool calls, so coding agents such as Qwen Code stopped. v1.1.2 fixes it. It also adds
+`GET /metrics` (Prometheus, llama-server's metric names) and long context through the server: `-e G9_KV_HOST=1`
+keeps Qwen4's KV cache in host RAM, tested to about 800K tokens. Other models are unchanged.
+
+**v1.1.1 (fix):** v1.1 stopped with an error once a Qwen4 conversation passed 2051 tokens. v1.1.1 adds Qwen4's
+sparse attention (QSA block selection, as in llama.cpp), so long prompts and chats work; 6 more Qwen4 quants are
+tested; and `g9-gen --kv-host` keeps the KV cache in host RAM for up to 1M tokens of context. Speed below 2051
+tokens and every other model are unchanged.

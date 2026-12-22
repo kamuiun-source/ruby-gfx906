@@ -1,4 +1,4 @@
-# FAQ
+# Ruby FAQ: LLMs on the MI50, MI60, Radeon VII and Radeon Pro VII
 
 Something broken? See [troubleshooting](troubleshooting.md) first.
 
@@ -11,12 +11,15 @@ Something broken? See [troubleshooting](troubleshooting.md) first.
 - [Docker or native?](#docker-or-native)
 - [How were the numbers measured?](#how-were-the-numbers-measured)
 - [How does it compare with llama.cpp?](#how-does-it-compare-with-llamacpp)
+- [How does it compare with other engines?](#how-does-it-compare-with-other-engines)
 
 ## Which model file should I download?
 
+For several agents on a 16 GB card, see [Qwen3.5 9B and 4B](../models/qwen3.5/README.md). Both passed eight-worker tests with a 16 GiB software limit.
+
 | Card | Model | File |
 |---|---|---|
-| 32 GB | **Qwen4-35B-A3B** | UD-Q4_K_XL, both parts (36 GB on disk: 24.5 GB goes on the GPU, the 11.5 GB of per-layer embeddings stay in system RAM) from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF): 161 tok/s decode with MTP, 2.7x llama.cpp |
+| 32 GB | **Qwen4-35B-A3B** | UD-Q4_K_XL, both parts (36 GB on disk: 24.5 GB goes on the GPU, the 11.5 GB of per-layer embeddings stay in system RAM) from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF): 127 tok/s decode, 2.1x llama.cpp, and 161 with MTP |
 | 16 GB | Qwen3.8-27B | `Qwen3.8-27B-UD-IQ3_XXS.gguf` (11 GB) from [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF), with `--kv q8_0` |
 | 32 GB | Qwen3.8-27B | The same UD-IQ3_XXS, or Q4_K_M (16.6 GB) for a little more quality |
 | 32 GB | Inkling 2 Mini | UD-Q4_K_XL (17.6 GB) |
@@ -40,9 +43,10 @@ but haven't been tested. Results from those cards are welcome in
 
 ## Can I use two or more GPUs?
 
-Not for one model. Ruby has no layer or tensor split: one process uses one GPU, and the whole model has to fit on
-it. To pick the card in a machine with several, the standard ROCm variable `HIP_VISIBLE_DEVICES` should work, but
-this hasn't been tested. llama.cpp can split a model across cards.
+Two, yes. The layer split (`-e G9_SPLIT=1,0`) puts the first layers on one card and the rest on the other; replies are
+the same as on one card, long prompts and several chats at once get faster, and it is the mode for two 16 GB cards.
+The tensor split (`-e G9_TSPLIT=0,1`) is an opt-in for Qwen3.8-27B that makes a single chat faster; it is not available
+for Qwen4 in 2.0. See [multi-gpu.md](multi-gpu.md). More than two cards: not yet.
 
 ## Can it offload to system RAM?
 
@@ -77,6 +81,24 @@ brings a community ROCm 7.14 build that still has it, so the host only needs the
 
 Ruby is developed on Linux. Windows and WSL are untested.
 
+## Why does going back to an earlier chat read the whole prompt again?
+
+Ruby reuses the part of a prompt that the slot already holds: a follow-up turn in the same chat, or a regenerated
+reply, starts where the shared part ends. A slot holds one conversation at a time, and a Qwen model's saved state
+keeps its recurrent layers, so once another chat has used the slot the earlier chat is read again from the start.
+
+Since 2.1, `--chat-resume MB` (Docker: `-e G9_CHAT_RESUME_MB=4096`) fixes that for Qwen models: when a slot moves to
+another conversation, the one it leaves is kept in up to MB of host RAM, and going back to it restores it instead of
+reading it again (a 12K-token Qwen4 chat: 13.4 s -> 0.9 s to the first word). Each kept chat costs host RAM (the
+server logs how much, e.g. about 1.4 GB for a 16K-token Qwen3.8-27B chat); the oldest goes first when the budget is
+full. `--sys-checkpoint` (`G9_SYS_CHECKPOINT=1`) helps new chats that share a long system prompt and tools.
+Chat resume is off with `--kv-host`, a two-card split, and image prompts.
+
+More slots also keep chats warm: `-e SLOTS=4` (or `--slots 4`), and a request goes to the slot whose conversation
+matches it the longest. Each slot needs its own KV cache, so less context fits. A reply goes on while another slot
+reads its prompt: on Qwen4 side by side (`G9_READ_CUS`), else in turns (`G9_DECODE_SHARE`, see [env.md](env.md)). MTP stays on while
+one reply is being written; several at once use it or batched steps, whichever is faster.
+
 ## How were the numbers measured?
 
 Every result is a row in [bench/results.csv](../bench/results.csv): the date, the commit, the file, the power cap,
@@ -90,9 +112,31 @@ The published speeds come from a cool card. A card that runs hot for a long time
 ## How does it compare with llama.cpp?
 
 On Qwen4-35B-A3B (UD-Q4_K_XL, one MI50 32 GB, same session as llama.cpp) Ruby decodes at 161 tok/s with MTP, 2.7x
-llama.cpp, and 127 tok/s without, 2.1x; prefill is 1718 tok/s, 1.5x. Ruby loads the same GGUF files. Every kernel has to pass a KLD check against a llama.cpp reference on the same file
+llama.cpp, and 127 tok/s without, 2.1x; prefill is 1807 tok/s, 1.6x. Ruby loads the same GGUF files. Every kernel has to pass a KLD check against a llama.cpp reference on the same file
 before it ships, so the output should match llama.cpp's closely. The speed-ups are in
 [bench/README.md](../bench/README.md).
 
 Use llama.cpp for other models, other GPUs, several GPUs or CPU offload. Use Ruby for Qwen4-35B-A3B, Qwen3.8-27B or
 Inkling 2 Mini on one gfx906 card.
+
+## How does it compare with other engines?
+
+On every model Ruby runs, it is faster than llama.cpp on the same card and GGUF file. That is what we have
+measured; we don't claim more. The figures:
+
+| Model | Against | Ruby | Other engine |
+|---|---|--:|--:|
+| Qwen4-35B-A3B UD-Q4_K_XL | upstream llama.cpp, decode, same session | 127.2 tok/s (161 with MTP) | 59.9 tok/s |
+| Qwen4-35B-A3B UD-Q4_K_XL | upstream llama.cpp, prefill 512, same session | 1807 tok/s | 1150 tok/s |
+| Qwen3.8-27B UD-IQ3_XXS | llama.cpp-gfx906 (mi50-playground kernels), decode | 38.9 tok/s (57.6 with MTP) | 30.3 tok/s |
+| Inkling 2 Mini UD-Q4_K_XL | upstream llama.cpp, decode | 84.1 tok/s | 28.1 tok/s |
+
+The 161 tok/s with MTP is against llama.cpp without speculative decoding. Users have measured both with MTP: on two
+Radeon Pro VII, Ruby 114-120 tok/s against llama.cpp's 57-58 ([#22](https://github.com/G0ldd1/ruby-gfx906/issues/22));
+on one MI50 with a GSQ-RCO IQ3_XXS file, Ruby 128.5 against 71.0, but there llama.cpp's prefill was faster
+([#23](https://github.com/G0ldd1/ruby-gfx906/discussions/23)). llama.cpp is also faster on a first image request while Ruby's vision encoder runs on the CPU (its default).
+
+Not measured yet on the same card and file: Strata, the vLLM forks for gfx906, other llama.cpp builds for gfx906
+(such as iacopPBK's fork and sixvolts' furnace) and reinstinct. Some of them publish Qwen4-35B-A3B figures from their
+own setups; until we run them side by side we make no claim either way. If you have numbers from one of them on your card, please post them in
+[Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions/2).

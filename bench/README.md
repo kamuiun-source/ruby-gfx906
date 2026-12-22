@@ -1,7 +1,7 @@
 # Benchmarks
 
 Ruby on one **Instinct MI50 32 GB**, in tokens a second (higher is better). Where a result has a llama.cpp
-number, both were measured in the same session on the same GGUF file: llama.cpp-gfx906 (llama.cpp with the
+number, both were measured on the same card and GGUF file, in the same session unless the run's note says otherwise: llama.cpp-gfx906 (llama.cpp with the
 [mi50-playground](https://github.com/G0ldd1/mi50-playground) gfx906 kernels) for Qwen, upstream llama.cpp for
 the Inkling family. KLD is the mean KL divergence of Ruby's output against a llama.cpp reference (lower is
 closer; 0 is identical). The Measured column gives the date, the commit and the GPU power cap.
@@ -10,7 +10,7 @@ closer; 0 is identical). The Measured column gives the date, the commit and the 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="charts/headline-dark.svg">
-  <img alt="Ruby vs llama.cpp: decode and prefill speed, same session" src="charts/headline-light.svg" width="100%">
+  <img alt="Ruby vs llama.cpp: decode and prefill speed, same card and file" src="charts/headline-light.svg" width="100%">
 </picture>
 
 ## Latest, per model
@@ -613,6 +613,118 @@ At long context (KLD only where it was measured at that context):
 |---|---|---|---|--:|--:|--:|---|
 | 2026-12-02 | `7917b59` | Decode | empty | 66.5 |  | 0.00459 | single run; g9-gen --chat 180 tokens; server 66.4 / 66.1 tok/s |
 | 2026-12-02 | `7917b59` | KLD | empty | 0.00459 |  | 0.00459 | first gate: upstream llama-perplexity 4x512 -ub 1 reference; same top 98.039 %; PPL 7.2229 vs 7.2288; prefill 0.004642 / 97.255 % |
+
+</details>
+
+### Qwen4-35B-A3B-UD-IQ3_XXS
+
+| | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
+|---|--:|--:|--:|--:|---|
+| Prefill, 512 tokens | **1697.7** |  |  |  | 2026-12-05 · `e9b578c` · 190 W |
+
+At long context (KLD only where it was measured at that context):
+
+| | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
+|---|--:|--:|--:|--:|---|
+| KLD at 512 | **0.010573** |  |  | 0.01057 | 2026-12-05 · `e9b578c` · 190 W |
+
+<details><summary>All 2 runs</summary>
+
+| Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
+|---|---|---|---|--:|--:|--:|---|
+| 2026-12-05 | `e9b578c` | KLD | 512 | 0.010573 |  | 0.01057 | IQ3 expert MMQ gate vs the new UD-IQ3_XXS base (iq3xxs16; upstream default ub vs -ub 1 0.010774 +- 0.000341 / 95.490 %): 16-chunk prefill KLD 0.010573 +- 0.000365 same top 95.637 % (G9_MMQ_IQ3=0 0.010088 / 95.760 %; limit 0.010774 + 2 x 0.000341 = 0.011456 / 93.990 %) PASS |
+| 2026-12-05 | `e9b578c` | Prefill, 512 tokens | empty | 1697.7 |  |  | IQ3_XXS / IQ3_S experts on the K-quant MoE MMQ; g9-gen --pp 512 x3 interleaved same session: 1697.7 1696.6 (and two noisy runs 1249.6 1317.6) vs G9_MMQ_IQ3=0 1325.6 1325.5 1318.1; no UD-IQ3_XXS KLD base yet (proxy vs the UD-Q3_K_XL base 0.054102 vs off 0.053156 +- 0.0022); gate pending; tune table on |
+
+</details>
+
+### Qwen4-35B-A3B-UD-IQ4_XS
+
+| | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
+|---|--:|--:|--:|--:|---|
+| Prefill, 512 tokens | **1635** |  |  | 0.01821 | 2026-12-05 · `f2ea072` · 190 W |
+
+<details><summary>All 1 runs</summary>
+
+| Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
+|---|---|---|---|--:|--:|--:|---|
+| 2026-12-05 | `f2ea072` | Prefill, 512 tokens | empty | 1635 |  | 0.01821 | IQ4_XS experts on the K-quant MoE MMQ (Mmqk IQ4_XS); g9-gen --pp 512 x3 interleaved same session: 1637.3 1634.5 1634.7 vs G9_MMQ_IQ4=0 1352.6 1276.1 1266.0; 16-chunk prefill KLD 0.018206 +- 0.000664 same top 94.167 % (off 0.017477 / 94.167 %; limit upstream noise 0.019020 + 2 x 0.000721 = 0.020462 / 93.641 %) PASS; tune table on |
+
+</details>
+
+### Qwen4-35B-A3B-UD-Q3_K_XL
+
+| | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
+|---|--:|--:|--:|--:|---|
+| Prefill, 512 tokens | **1774.6** |  |  | 0.01256 | 2026-12-05 · `e9b578c` · 190 W |
+
+<details><summary>All 2 runs</summary>
+
+| Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
+|---|---|---|---|--:|--:|--:|---|
+| 2026-12-05 | `e9b578c` | Prefill, 512 tokens | empty | 1774.6 |  | 0.01256 | IQ3_XXS / IQ3_S experts on the K-quant MoE MMQ; g9-gen --pp 512 x3 interleaved same session: 1774.6 1774.0 1777.4 vs G9_MMQ_IQ3=0 1547.6 1547.0 1543.0; 16-chunk prefill KLD 0.012557 +- 0.000415 same top 94.387 % (off 0.011946 / 95.196 %; limit 0.013419 / 94.161 %) PASS; tune table on |
+| 2026-12-05 | `f2ea072` | Prefill, 512 tokens | empty | 1537.5 |  | 0.01195 | IQ4_XS experts on the K-quant MoE MMQ; g9-gen --pp 512 x3 interleaved same session: 1537.5 1543.5 1531.6 vs G9_MMQ_IQ4=0 1440.8 1439.9 1435.0; 16-chunk prefill KLD 0.011946 +- 0.000358 same top 95.196 % (off 0.012288 / 95.123 %; limit 0.012637 + 2 x 0.000391 = 0.013419 / 94.161 %) PASS; tune table on |
+
+</details>
+
+### Qwen4-35B-A3B-UD-Q4_K_XL
+
+| | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
+|---|--:|--:|--:|--:|---|
+| Decode with MTP depth 1 (prose) | **161.5** |  |  |  | 2026-12-05 · `df6d743+wip` · 190 W |
+| Decode | **128.6** | 59.93 | **2.15×** |  | 2026-12-17 · `9271139` · 190 W |
+| Prefill, 512 tokens | **1714.1** | 1152.2 | **1.49×** | 0.01757 | 2026-12-05 · `74a2eca` · 190 W |
+| decode-mtp1 | **101.3** |  |  |  | 2026-12-04 · `ee107d0` · 190 W |
+| decode_mtp1 | **160.9** | 59.93 | **2.68×** |  | 2026-12-05 · `3a2578e` · 190 W |
+| server_chat | **158.8** | 67.4 | **2.36×** |  | 2026-12-17 · `9271139` · 190 W |
+| server_code | **219** | 67.6 | **3.24×** |  | 2026-12-17 · `9271139` · 190 W |
+| server_edit | **303.6** | 67 | **4.53×** |  | 2026-12-17 · `9271139` · 190 W |
+
+At long context (KLD only where it was measured at that context):
+
+| | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
+|---|--:|--:|--:|--:|---|
+| KLD at 512 | **0.01689** |  |  | 0.01689 | 2026-12-05 · `d9d3359` · 190 W |
+| tune at 512 | **1307.9** |  |  |  | 2026-12-05 · `0cb5ad4` · 190 W |
+| Prefill at 512 | **1813.4** | 1150.3 | **1.58×** |  | 2026-12-17 · `9271139` · 190 W |
+| Prefill at 4096 | **1579.3** | 1149.86 | **1.37×** |  | 2026-12-09 · `c93fd01` · 190 W |
+
+<details><summary>All 33 runs</summary>
+
+| Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
+|---|---|---|---|--:|--:|--:|---|
+| 2026-12-17 | `9271139` | Decode | empty | 128.6 | 59.93 |  | v2.1.3 release image (ghcr 2.1.3): g9-gen 256 tokens MTP 0 greedy; cool card (<= 45 C); median of 3 runs 125.0 128.6 128.6 alternated with 2.1.2 (129.3 129.2 128.7); llama.cpp 15dd330 as recorded 2026-12-05 (not the same session) |
+| 2026-12-17 | `9271139` | Prefill | 512 | 1813.4 | 1150.3 |  | v2.1.3 release image (ghcr 2.1.3): g9-gen --pp 512; cool card (<= 45 C); median of 3 runs 1810.3 1813.4 1822.2 alternated with 2.1.2 (1786.3 1758.1 1768.8); llama-bench 15dd330 as recorded 2026-12-05 (not the same session) |
+| 2026-12-17 | `9271139` | server_edit | empty | 303.6 | 67 |  | v2.1.3 release image (ghcr 2.1.3): server 512 tokens; MTP auto; cool card (<= 45 C); median of 3 runs 303.6 303.6 303.6 alternated with 2.1.2 (301.8 303.5 296.9); llama-server 15dd330 as recorded 2026-12-09 (not the same session) |
+| 2026-12-17 | `9271139` | server_code | empty | 219 | 67.6 |  | v2.1.3 release image (ghcr 2.1.3): server 512 tokens; MTP auto; cool card (<= 45 C); median of 3 runs 218.8 219.2 219.0 alternated with 2.1.2 (208.7 218.4 218.6); llama-server 15dd330 as recorded 2026-12-09 (not the same session) |
+| 2026-12-17 | `9271139` | server_chat | empty | 158.8 | 67.4 |  | v2.1.3 release image (ghcr 2.1.3): server 512 tokens; MTP auto; cool card (<= 45 C); median of 3 runs 158.8 159.0 158.7 alternated with 2.1.2 (151.0 158.2 158.4); llama-server 15dd330 as recorded 2026-12-09 (not the same session) |
+| 2026-12-13 | `0094df0` | Prefill | 512 | 1786 | 1150.3 |  | v2.1.1 release image: pp512 in the release gate; llama-bench 15dd330 as recorded 2026-12-05 (not the same session; 1131.7 on 2026-12-13) |
+| 2026-12-13 | `0094df0` | server_edit | empty | 296 | 67 |  | v2.1.1 release image: server 512 tokens; MTP auto; average of 3 runs 297.4 293.8 297.5; llama-server 15dd330 as recorded 2026-12-09 (not the same session; other prompts) |
+| 2026-12-13 | `0094df0` | server_code | empty | 216 | 67.6 |  | v2.1.1 release image: server 512 tokens; MTP auto; average of 3 runs 217.3 212.6 217.4; llama-server 15dd330 as recorded 2026-12-09 (not the same session; other prompts) |
+| 2026-12-13 | `0094df0` | server_chat | empty | 157 | 67.4 |  | v2.1.1 release image: server 512 tokens; MTP auto; average of 3 runs 157.9 154.8 158.5; llama-server 15dd330 as recorded 2026-12-09 (not the same session; other prompts) |
+| 2026-12-09 | `c93fd01` | Server, requests at once (total) | empty | 306.1 |  |  | v2.0 release bench: 8 slots 256 tokens each aggregate (runs 274.0 306.1); 4 slots 261.8; built-in head (MTP off with more than one slot); 1.1.8 cannot run slots on Qwen4 |
+| 2026-12-09 | `c93fd01` | Prefill | 4096 | 1579.3 | 1149.86 |  | v2.0 release bench: pp4096 warm runs 1579.3 1578.0; llama-bench 1149.86 +- 1.18; 1.1.8 1573.4 |
+| 2026-12-09 | `c93fd01` | Prefill | 512 | 1720.5 | 960.36 |  | v2.0 release bench: g9-gen --pp 512 warm runs 1714.3 1720.5; llama-bench pp512 960.36 +- 56.09 same session; 1.1.8 1718.7 |
+| 2026-12-09 | `c93fd01` | server_edit | empty | 232.2 | 67 |  | v2.0 release bench: edit prompt (201 tokens); MTP head file depth 3; runs 232.1 232.2 232.2; llama-server same session |
+| 2026-12-09 | `c93fd01` | server_code | empty | 191.4 | 67.6 |  | v2.0 release bench: code prompt; MTP head file depth 3; runs 189.2 191.4 191.4; llama-server same session |
+| 2026-12-09 | `c93fd01` | server_chat | empty | 166.8 | 67.4 |  | v2.0 release bench: server 256 tokens temperature 0 thinking off; MTP head file 1207 Q8_0 at its default depth 3; runs 165.4 166.8 166.8; llama-server upstream 15dd330 same session; same card; cool GPU |
+| 2026-12-05 | `3a2578e` | Prefill | 512 | 1717.8 | 1150.3 |  | v1.1 headline: cool GPU (idle then rest to junction <= 40 C before every run); release candidate 3a2578e; upstream llama.cpp 15dd330 -ngl 99 -fa 1 -ot per_layer_token_embd=CPU in the same session; 3 interleaved rounds; medians; Ruby pp512 (warm run in each process) 1719.2 1711.1 1717.8; upstream pp512 1106.99 1153.98 1150.30 |
+| 2026-12-05 | `3a2578e` | decode_mtp1 | empty | 160.9 | 59.93 |  | v1.1 headline: cool GPU (idle then rest to junction <= 40 C before every run); release candidate 3a2578e; upstream llama.cpp 15dd330 -ngl 99 -fa 1 -ot per_layer_token_embd=CPU in the same session; 3 interleaved rounds; medians; Ruby tg128 mtp 1 160.0 160.9 161.0 |
+| 2026-12-05 | `3a2578e` | Decode | empty | 127.2 | 59.93 |  | v1.1 headline: cool GPU (idle then rest to junction <= 40 C before every run); release candidate 3a2578e; upstream llama.cpp 15dd330 -ngl 99 -fa 1 -ot per_layer_token_embd=CPU in the same session; 3 interleaved rounds; medians; Ruby tg128 mtp 0 124.9 127.3 127.2; upstream tg128 58.89 59.93 60.66 |
+| 2026-12-05 | `df6d743+wip` | Decode with MTP | empty | 161.5 |  |  | verify qkv + z as one matvec over the merged attn_qkv_gate (q4_qkvz_mat) with strides through k_gdn_head_nb and k_gdn_commit; same binary tg128 mtp 1 x3 vs G9_QKVZ_N=0: prose 161.5 161.5 161.4 vs 159.3 159.5 159.4; code 159.1 158.8 158.8 vs 157.0 156.4 156.9 (+1.3 %); text identical; same-session base: mtp 0 127.7 127.8 / 127.7 127.5; mtp 1 161.4 161.4 (85.5 %) / 158.9 158.9 (84.3 %); mtp 2 159.8 159.4 / 149.3 149.2; mtp 1 / 2 greedy text identical to mtp 0; check-n 0 of 131; cold mtp 1 vs 0 identical |
+| 2026-12-05 | `df6d743+wip` | Decode with MTP | empty | 161.4 |  |  | verify GDN head with the token-independent steps batched (k_gdn_head_nb); same binary tg128 mtp 1 x3 interleaved vs G9_GDN_NB=0: prose 161.1 161.3 161.3 vs 160.4 160.2 160.4; code 158.8 158.6 158.7 vs 157.9 157.8 157.8 (+0.5 %); text identical; tree also had G=8 multi-query attention (+0.1 % noise) and the eh_proj mv (mixed) which are not in v1.1-rc |
+| 2026-12-05 | `74fae4a` | Decode with MTP | empty | 150.5 |  | 0.01811 | MTP baseline; tg128 x3 interleaved mtp 0 / 1 / 2 same session; prose prompt: 117.8 118.3 118.1 / 150.1 150.6 150.8 (85.5 % accepted) / 146.5 148.3 148.1 (64.3 %); code prompt: 113.0 118.3 118.3 / 149.2 150.5 150.2 (87.0 %) / 147.0 150.7 150.5 (68.2 %); greedy text identical to mtp 0; G9_MTP_PROF mtp 1 cycle 12.36 ms = draft 1.25 + verify body 10.25 + verify lm_head 0.59 + host 0.27 |
+| 2026-12-05 | `74fae4a` | Prefill, 512 tokens | empty | 1721.2 |  | 0.01626 | merge of qwen4-dec-r; g9-gen --pp 512 x3 interleaved vs the qwen4-dec-r binary (b2f7e55 prefill): 1720.7 1721.2 1719.2 vs 1631.2 1631.1 1631.1 |
+| 2026-12-05 | `74fae4a` | Decode | empty | 118.2 |  | 0.01811 | merge of qwen4-dec-r (decode launch cuts) onto qwen4-draft a05d12c; tg128 x3 interleaved vs the qwen4-dec-r binary (282e856): 117.8 118.2 118.2 vs 115.7 118.1 118.3; greedy text identical; check-n 0 of 131; MTP 1 / 2 greedy == plain; KLD 16 chunks decode 0.018106 +- 0.000652 / 94.926 % prefill 0.016260 +- 0.000501 / 94.804 % (limit 0.019632 / 93.059 %) PASS |
+| 2026-12-05 | `74a2eca` | Prefill, 512 tokens | empty | 1714.1 | 1152.2 | 0.01757 | prefill: GDN pre a block a token (k_gdn_pf_pre2) + scan sums on DPP; g9-gen --pp 512 x3 interleaved same session (tune table on): 1713.2 1714.1 1715.5 vs both off 1678.9 1675.5 1677.0; pre only 1681.9 1692.7 1691.2; DPP only 1697.8 1693.6 1700.3; upstream 15dd330 llama-bench 1152.2 from the 14:50 session (not the same session); 64-chunk prefill KLD 0.017572 +- 0.000545 same top 95.950 % PASS; 16 chunks 0.016260 / 94.804 % |
+| 2026-12-05 | `0cb5ad4` | tune | 512 | 1307.9 |  | 0.01755 | tune table tune/Qwen4-35B-A3B-UD-Q4_K_XL.tune from the g9-lab sweep (mmq_nc q4_K 8; ids_s q6_K 1; ks q8_0/260x8192 4) on d9d3359: pp512 x3 interleaved 1306.9 1307.9 1304.4 vs none 1263.4 1278.1 1274.2; tg128 71.5 86.7 86.8 vs 59.3 85.1 85.2 (first pair cold: PLE page faults); decode 16-chunk KLD 0.017549 / 94.657 %; prefill 0.017701 / 95.000 % (unchanged) PASS; table not committed yet (re-sweep with gks running) |
+| 2026-12-05 | `0cb5ad4` | Prefill, 512 tokens | empty | 1682.3 | 1152.2 | 0.01722 | prefill: dense k_mmq reads Q8_0 v4 directly (no per-chunk k_q8w copy) + split-K; GDN scan split by value columns with LDS chunks; router GEMM 32x32 tiles + prefetch; g9-gen --pp 512 x3 interleaved same session (tune table on): 1675.7 1682.3 1683.5 vs G9_MMQ_Q8V=0 1448.3 1453.4 1452.3 vs G9_GDN_SCAN=0 1617.5 1621.5 1623.2 vs G9_ROUTER_PF=0 1672.4 1676.0 1674.1; earlier session split-K + router tiles 1405.5 1407.6 1403.4 vs 1272.7 1271.3 1271.3; upstream 15dd330 llama-bench 1152.2 from the 14:50 session (not the same session); 64-chunk prefill KLD 0.017222 +- 0.000524 same top 95.913 % PASS; 16 chunks 0.018312 / 94.265 % (identical with G9_MMQ_Q8V=0) |
+| 2026-12-05 | `d9d3359` | KLD | 512 | 0.01689 |  | 0.01689 | gate for d9d3359 (relative to upstream noise); decode 16 chunks 0.016890 +- 0.000623 same top 94.902 %; prefill 16 chunks 0.017701 +- 0.000655 / 95.000 %; prefill 64 chunks 0.017150 +- 0.000473 / 96.048 % (limit 0.018661 / 94.425 %); MMQ alone 64 chunks 0.016976 / 95.968 %; one-level router GEMM was 0.018731 (16 chunks) so it uses two-level sums; check-n 0 of 131 differ; MTP 1 and 2 greedy identical; cold 1650-token prompt mtp 0 / 1 identical; PASS |
+| 2026-12-05 | `d9d3359` | Prefill, 512 tokens | empty | 1274.2 | 1152.2 | 0.01715 | K-quant MoE MMQ items + prefill router GEMM; g9-gen --pp 512 x3 interleaved same session: router GEMM 1274.2 1278.0 1271.5 vs matvec router 1226.5 1228.1 1225.9; g9-lab same session (MMQ vs old items matvec): pp512 1274.7 1270.1 1249.8 vs 565.6 563.7 558.8; pp1024 chunk 1499.8 1497.0 1444.1 vs 620.2 618.8 607.7; llama.cpp-tile port k_mmq_kq 746.5 745.5 725.0 (off); upstream 15dd330 llama-bench 1152.2 from the 14:50 session (not the same session); 64-chunk prefill KLD 0.017150 +- 0.000473 same top 96.048 % PASS |
+| 2026-12-04 | `d9d3359` | Decode | empty | 85.5 |  | 0.01689 | decode fusions (hc_pre + combine; split-K hc down; fp32 router + argmax top-K; ids2 gate+up; shared expert mv_q8; PLE gather pinned); g9-gen tg128 warm page cache x3 interleaved same session 85.7 85.5 85.4 vs e3f307d 80.7 80.8 80.6 (+6.0 %); cold-cache runs 85.1 85.4 85.3 vs 65.5 80.3 61.7 (e3f307d slow runs: PLE n-gram page faults); greedy text identical across runs |
+| 2026-12-04 | `ee107d0` | Prefill, 512 tokens | empty | 520.7 | 1152.2 | 0.01832 | qwen4 first run; g9-gen --pp 512 warm runs 520.7 520.6 520.8 (3 processes); upstream 15dd330 llama-bench pp512 1152.2 / 1155.5 from the 14:50 baseline session (not the same session); furnace 1114 |
+| 2026-12-04 | `ee107d0` | decode-mtp1 | empty | 101.3 |  |  | qwen4 first run; g9-gen --mtp 1 tg128 1 run; 77.8 % accepted; mtp 2 91.5 tok/s 56.7 % accepted |
+| 2026-12-04 | `ee107d0` | Decode | empty | 75.7 | 60.6 | 0.01922 | qwen4 first run (dense QSA; no tuning); g9-gen tg128 3 runs 63.3 80.4 75.7 (spread not yet explained); upstream 15dd330 llama-bench tg128 60.58 / 60.86 from the 14:50 baseline session (not the same session); furnace ec04950 62.9 |
+| 2026-12-04 | `ee107d0` | KLD | 512 | 0.019222 |  | 0.01922 | qwen4 bring-up gate (relative to upstream noise); 16 chunks of 512 longtext; vs upstream 15dd330 -ub 1 base PPL 5.6969 (-ot per_layer_token_embd=CPU); upstream default ub vs base 0.018280 +- 0.000676 / same top 94.559 %; upstream -ub 1 rerun 0.000000; Ruby decode 0.019222 +- 0.001158 / 94.216 %; prefill 0.018319 +- 0.000661 / 94.608 %; check-n 0 of 131 differ; MTP 1 and 2 greedy identical to plain; cold 1650-token prompt mtp 0 / 1 identical; all PASS |
 
 </details>
 

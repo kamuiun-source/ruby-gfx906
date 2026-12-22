@@ -3,7 +3,7 @@
             const char * v = std::getenv("G9_DFLASH2_SAMPLED");
             return !v || std::string(v) != "0";
         }();
-        return r.imgs.empty() && (r.sp.temp <= 0.f || enabled);
+        return r.imgs.empty() && !r.grammar && r.logprobs < 0 && !r.think_room && (r.sp.temp <= 0.f || enabled);
     }
 
     void dflash_first(Slot & slot) {

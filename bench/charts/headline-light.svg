@@ -1,29 +1,43 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 328" width="960" height="328" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 512" width="960" height="512" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
 <title>Ruby vs llama.cpp, tok/s</title>
-<desc>Ruby versus llama.cpp measured in the same session on the same GGUF file (llama.cpp-gfx906 for Qwen, upstream llama.cpp for Inkling). Numbers and notes: bench/README.md</desc>
+<desc>Ruby versus llama.cpp on the same card and GGUF file (llama.cpp-gfx906 for Qwen, upstream llama.cpp for Inkling). Numbers and notes: bench/README.md</desc>
 <rect width="100%" height="100%" rx="8" fill="#FCFCFB"/>
-<text x="24" y="32" font-size="18" font-weight="600" fill="#0B0B0B">Ruby vs llama.cpp<tspan dx="10" font-weight="400" font-size="14" fill="#52514E">tok/s on one MI50 32 GB, same GGUF file, same session; higher is better</tspan></text>
+<text x="24" y="32" font-size="18" font-weight="600" fill="#0B0B0B">Ruby vs llama.cpp<tspan dx="10" font-weight="400" font-size="14" fill="#52514E">tok/s on one MI50 32 GB, same GGUF file, same card; higher is better</tspan></text>
 <rect x="24" y="48" width="14" height="10" rx="2" fill="#D4143F"/><text x="44" y="57" font-size="12" fill="#52514E">Ruby</text>
 <rect x="94" y="48" width="14" height="10" rx="2" fill="#2A78D6"/><text x="114" y="57" font-size="12" fill="#52514E">llama.cpp</text>
-<text x="936" y="57" font-size="11" text-anchor="end" fill="#898781">measured 2026-12-04</text>
+<text x="936" y="57" font-size="11" text-anchor="end" fill="#898781">measured 2026-12-17</text>
 <text x="24" y="80" font-size="14" font-weight="600" fill="#0B0B0B">Decode</text>
-<text x="24" y="102" font-size="13" fill="#0B0B0B"><tspan font-weight="600">Qwen3.8-27B</tspan><tspan fill="#52514E"> · Decode</tspan></text><text x="456" y="134" font-size="20" font-weight="700" text-anchor="end" fill="#D4143F">1.28×</text>
-<rect x="24" y="110" width="141.5" height="16" rx="3" fill="#D4143F"/><text x="171.5" y="122.5" font-size="12" font-weight="600" fill="#0B0B0B">38.9</text>
-<rect x="24" y="130" width="110.3" height="16" rx="3" fill="#2A78D6"/><text x="140.3" y="142.5" font-size="12" font-weight="400" fill="#52514E">30.3</text>
-<text x="24" y="172" font-size="13" fill="#0B0B0B"><tspan font-weight="600">Qwen3.8-27B</tspan><tspan fill="#52514E"> · Decode with MTP</tspan></text><text x="456" y="204" font-size="20" font-weight="700" text-anchor="end" fill="#D4143F">1.90×</text>
-<rect x="24" y="180" width="209.6" height="16" rx="3" fill="#D4143F"/><text x="239.6" y="192.5" font-size="12" font-weight="600" fill="#0B0B0B">57.6</text>
-<rect x="24" y="200" width="110.3" height="16" rx="3" fill="#2A78D6"/><text x="140.3" y="212.5" font-size="12" font-weight="400" fill="#52514E">30.3</text>
-<text x="24" y="242" font-size="13" fill="#0B0B0B"><tspan font-weight="600">Inkling 2 Mini</tspan><tspan fill="#52514E"> · Decode</tspan></text><text x="456" y="274" font-size="20" font-weight="700" text-anchor="end" fill="#D4143F">2.99×</text>
-<rect x="24" y="250" width="306.0" height="16" rx="3" fill="#D4143F"/><text x="336.0" y="262.5" font-size="12" font-weight="600" fill="#0B0B0B">84.1</text>
-<rect x="24" y="270" width="102.2" height="16" rx="3" fill="#2A78D6"/><text x="132.2" y="282.5" font-size="12" font-weight="400" fill="#52514E">28.1</text>
+<text x="24" y="102" font-size="13" fill="#0B0B0B"><tspan font-weight="600">Qwen4-35B-A3B</tspan><tspan fill="#52514E"> · Editing, MTP</tspan></text><text x="456" y="134" font-size="20" font-weight="700" text-anchor="end" fill="#D4143F">4.53×</text>
+<rect x="24" y="110" width="306.0" height="16" rx="3" fill="#D4143F"/><text x="336.0" y="122.5" font-size="12" font-weight="600" fill="#0B0B0B">303.6</text>
+<rect x="24" y="130" width="67.5" height="16" rx="3" fill="#2A78D6"/><text x="97.5" y="142.5" font-size="12" font-weight="400" fill="#52514E">67.0</text>
+<text x="24" y="172" font-size="13" fill="#0B0B0B"><tspan font-weight="600">Qwen4-35B-A3B</tspan><tspan fill="#52514E"> · Chat, MTP</tspan></text><text x="456" y="204" font-size="20" font-weight="700" text-anchor="end" fill="#D4143F">2.36×</text>
+<rect x="24" y="180" width="160.1" height="16" rx="3" fill="#D4143F"/><text x="190.1" y="192.5" font-size="12" font-weight="600" fill="#0B0B0B">158.8</text>
+<rect x="24" y="200" width="67.9" height="16" rx="3" fill="#2A78D6"/><text x="97.9" y="212.5" font-size="12" font-weight="400" fill="#52514E">67.4</text>
+<text x="24" y="242" font-size="13" fill="#0B0B0B"><tspan font-weight="600">Qwen3.8-27B</tspan><tspan fill="#52514E"> · Decode</tspan></text><text x="456" y="274" font-size="20" font-weight="700" text-anchor="end" fill="#D4143F">1.28×</text>
+<rect x="24" y="250" width="39.2" height="16" rx="3" fill="#D4143F"/><text x="69.2" y="262.5" font-size="12" font-weight="600" fill="#0B0B0B">38.9</text>
+<rect x="24" y="270" width="30.6" height="16" rx="3" fill="#2A78D6"/><text x="60.6" y="282.5" font-size="12" font-weight="400" fill="#52514E">30.3</text>
+<text x="24" y="312" font-size="13" fill="#0B0B0B"><tspan font-weight="600">Qwen3.8-27B</tspan><tspan fill="#52514E"> · Decode with MTP</tspan></text><text x="456" y="344" font-size="20" font-weight="700" text-anchor="end" fill="#D4143F">1.90×</text>
+<rect x="24" y="320" width="58.1" height="16" rx="3" fill="#D4143F"/><text x="88.1" y="332.5" font-size="12" font-weight="600" fill="#0B0B0B">57.6</text>
+<rect x="24" y="340" width="30.6" height="16" rx="3" fill="#2A78D6"/><text x="60.6" y="352.5" font-size="12" font-weight="400" fill="#52514E">30.3</text>
+<text x="24" y="382" font-size="13" fill="#0B0B0B"><tspan font-weight="600">Inkling 2 Mini</tspan><tspan fill="#52514E"> · Decode</tspan></text><text x="456" y="414" font-size="20" font-weight="700" text-anchor="end" fill="#D4143F">2.99×</text>
+<rect x="24" y="390" width="84.8" height="16" rx="3" fill="#D4143F"/><text x="114.8" y="402.5" font-size="12" font-weight="600" fill="#0B0B0B">84.1</text>
+<rect x="24" y="410" width="28.3" height="16" rx="3" fill="#2A78D6"/><text x="58.3" y="422.5" font-size="12" font-weight="400" fill="#52514E">28.1</text>
 <text x="504" y="80" font-size="14" font-weight="600" fill="#0B0B0B">Prefill</text>
-<text x="504" y="102" font-size="13" fill="#0B0B0B"><tspan font-weight="600">Qwen3.8-27B</tspan><tspan fill="#52514E"> · 512-token prompt</tspan></text><text x="936" y="134" font-size="20" font-weight="700" text-anchor="end" fill="#D4143F">1.43×</text>
-<rect x="504" y="110" width="148.8" height="16" rx="3" fill="#D4143F"/><text x="658.8" y="122.5" font-size="12" font-weight="600" fill="#0B0B0B">336.0</text>
-<rect x="504" y="130" width="103.9" height="16" rx="3" fill="#2A78D6"/><text x="613.9" y="142.5" font-size="12" font-weight="400" fill="#52514E">234.6</text>
-<text x="504" y="172" font-size="13" fill="#0B0B0B"><tspan font-weight="600">Qwen3.8-27B</tspan><tspan fill="#52514E"> · 8K-token prompt</tspan></text><text x="936" y="204" font-size="20" font-weight="700" text-anchor="end" fill="#D4143F">1.50×</text>
-<rect x="504" y="180" width="128.0" height="16" rx="3" fill="#D4143F"/><text x="638.0" y="192.5" font-size="12" font-weight="600" fill="#0B0B0B">289.2</text>
-<rect x="504" y="200" width="85.5" height="16" rx="3" fill="#2A78D6"/><text x="595.5" y="212.5" font-size="12" font-weight="400" fill="#52514E">193.2</text>
-<text x="504" y="242" font-size="13" fill="#0B0B0B"><tspan font-weight="600">Inkling 2 Mini</tspan><tspan fill="#52514E"> · 1.5K-token prompt</tspan></text><text x="936" y="274" font-size="20" font-weight="700" text-anchor="end" fill="#D4143F">1.55×</text>
-<rect x="504" y="250" width="306.0" height="16" rx="3" fill="#D4143F"/><text x="816.0" y="262.5" font-size="12" font-weight="600" fill="#0B0B0B">691.1</text>
-<rect x="504" y="270" width="196.9" height="16" rx="3" fill="#2A78D6"/><text x="706.9" y="282.5" font-size="12" font-weight="400" fill="#52514E">444.6</text>
+<text x="504" y="102" font-size="13" fill="#0B0B0B"><tspan font-weight="600">Qwen4-35B-A3B</tspan><tspan fill="#52514E"> · 512-token prompt</tspan></text><text x="936" y="134" font-size="20" font-weight="700" text-anchor="end" fill="#D4143F">1.58×</text>
+<rect x="504" y="110" width="306.0" height="16" rx="3" fill="#D4143F"/><text x="816.0" y="122.5" font-size="12" font-weight="600" fill="#0B0B0B">1813.4</text>
+<rect x="504" y="130" width="194.1" height="16" rx="3" fill="#2A78D6"/><text x="704.1" y="142.5" font-size="12" font-weight="400" fill="#52514E">1150.3</text>
+<text x="504" y="172" font-size="13" fill="#0B0B0B"><tspan font-weight="600">Qwen3.8-27B</tspan><tspan fill="#52514E"> · 512-token prompt</tspan></text><text x="936" y="204" font-size="20" font-weight="700" text-anchor="end" fill="#D4143F">1.43×</text>
+<rect x="504" y="180" width="56.7" height="16" rx="3" fill="#D4143F"/><text x="566.7" y="192.5" font-size="12" font-weight="600" fill="#0B0B0B">336.0</text>
+<rect x="504" y="200" width="39.6" height="16" rx="3" fill="#2A78D6"/><text x="549.6" y="212.5" font-size="12" font-weight="400" fill="#52514E">234.6</text>
+<text x="504" y="242" font-size="13" fill="#0B0B0B"><tspan font-weight="600">Qwen3.8-27B</tspan><tspan fill="#52514E"> · 8K-token prompt</tspan></text><text x="936" y="274" font-size="20" font-weight="700" text-anchor="end" fill="#D4143F">1.50×</text>
+<rect x="504" y="250" width="48.8" height="16" rx="3" fill="#D4143F"/><text x="558.8" y="262.5" font-size="12" font-weight="600" fill="#0B0B0B">289.2</text>
+<rect x="504" y="270" width="32.6" height="16" rx="3" fill="#2A78D6"/><text x="542.6" y="282.5" font-size="12" font-weight="400" fill="#52514E">193.2</text>
+<text x="504" y="312" font-size="13" fill="#0B0B0B"><tspan font-weight="600">Inkling 2 Mini</tspan><tspan fill="#52514E"> · 1.5K-token prompt</tspan></text><text x="936" y="344" font-size="20" font-weight="700" text-anchor="end" fill="#D4143F">1.55×</text>
+<rect x="504" y="320" width="116.6" height="16" rx="3" fill="#D4143F"/><text x="626.6" y="332.5" font-size="12" font-weight="600" fill="#0B0B0B">691.1</text>
+<rect x="504" y="340" width="75.0" height="16" rx="3" fill="#2A78D6"/><text x="585.0" y="352.5" font-size="12" font-weight="400" fill="#52514E">444.6</text>
+<line x1="24" y1="460" x2="936" y2="460" stroke="#E1E0D9"/><text x="24" y="486" font-size="12" font-weight="600" letter-spacing="1.2" fill="#898781">COMING SOON</text>
+<rect x="132" y="469" width="227" height="24" rx="12" fill="none" stroke="#D4143F" stroke-dasharray="4 3"/><text x="246" y="486" font-size="12" font-weight="600" text-anchor="middle" fill="#D4143F">Qwen3.8-Flash-Next · two MI50s</text>
+<rect x="369" y="469" width="89" height="24" rx="12" fill="none" stroke="#D4143F" stroke-dasharray="4 3"/><text x="414" y="486" font-size="12" font-weight="600" text-anchor="middle" fill="#D4143F">Qwen3.5-9B</text>
+<rect x="468" y="469" width="137" height="24" rx="12" fill="none" stroke="#D4143F" stroke-dasharray="4 3"/><text x="537" y="486" font-size="12" font-weight="600" text-anchor="middle" fill="#D4143F">Bonsai 8B · 1-bit</text>
+<rect x="615" y="469" width="192" height="24" rx="12" fill="none" stroke="#D4143F" stroke-dasharray="4 3"/><text x="712" y="486" font-size="12" font-weight="600" text-anchor="middle" fill="#D4143F">Ternary Bonsai 9B and 27B</text>
 </svg>

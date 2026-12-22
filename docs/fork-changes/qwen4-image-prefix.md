@@ -1,4 +1,31 @@
-# Persistent staged image analysis prefix
+# OpenCode 共通指示と画像分析用のディスクKV
+
+## MI50・MTP最大幅4・2スロット（2026-12-22）
+
+[起動手順](enpitsu-ja-mtp.md)のスクリプトが隣接する local-llm/opencode-preview/ruby_kv.py の --docker-args を使用する。共有NVMeの `/run/media/t-saka/ボリューム/AI/share/kv_cache/ruby` を /ruby-cache にマウントし、起動時に G9_IMAGE_CACHE_DIR=/ruby-cache を渡す。未設定ではディスク保存なし。モデル領域は読み取り専用。1枚のGPU上のQwen4、明示的なG9_PLE、デバイスKVを対象とする。上流の --dflash、GPU分割、ホストKVは対象外。
+
+- OpenCode の attachments/ruby-skill.js がローカルの Ruby プロバイダーの通常の主リクエストだけに `X-Ruby-Cache-Profile: system-tools` を付ける。画像なしで、先頭のsystem/developerとツール定義を残し、最初のユーザー発言以降を異なるダミー入力に差し替えて2回レンダリングする。両者と実入力のトークンが共通の先頭部分だけを対象にする。1024トークン未満は対象外。初回は保存コストがかかる。クライアントがsystemに含めた内容は保存対象になり得るため、保存領域を信頼できるローカル利用に限る。
+- 会話IDは使わない。本文や回答をスレッド単位で退避しない。スロットで同じ長さ以上を再利用できる場合はそれを優先する。通常のAPIリクエストには自動適用しない。画像分析は下記の専用ヘッダーと固定部分の境界を維持する。
+- chat/system-tools、image-analysis/composition-pose、image-analysis/composition-pose-batch の各ディレクトリで、モデル・PLE・MTPファイルの識別情報、MTP幅、チャットテンプレート本体、実際の固定トークン列、定義、KV形式、コンテキスト、実行ファイル、G9設定などをハッシュ化してファイルを選ぶ。旧版は再利用しない。各ディレクトリ16ファイルまで、新規作成できなければ通常のプリフィルに戻る。既存ファイルは自動削除しない。1ファイル最大768 MiB。CLIの --list は整合性を確認する。実際の互換性はリクエスト時に判定する。
+- 読込担当に貸し出したスロットも含め、対象スロットの本体とMTP層のKV・索引、GDN、畳み込み、PLE、保留中の隠れ状態を扱う。準備専用リクエストは出力行を生成しない。並列読込でこの場合にも先頭トークンを選ぼうとしてGPUエラーになる問題を修正し、0生成での完了を再確認した。
+
+### OpenCode CLI 新規セッションの実測
+
+Enpitsu-JA UD-Q4_K_XL、Visionロード、F16 KV 24576 × 2。毎回 `/opt/OpenCode/resources/opencode-cli run -m ruby/Qwen4-35B-A3B --format json` に異なる単語だけを答える指示を渡した。下表は主リクエストのサーバーログの read 時間。別途発生した短い補助リクエストや待ち、生成時間は含まない。
+
+| 作業フォルダ・条件 | 入力 | 再利用 | プリフィル秒 | 回答 |
+|---|---:|---:|---:|---|
+| local-llm 初回 | 14706 | 0 | 10.97 | CAT |
+| local-llm 別スレッド | 14707 | 14687 | 1.32 | DOG |
+| Ruby再起動後 | 14707 | 14687 | 1.59 | BIRD |
+| ruby-gfx906 初回 | 13503 | 0 | 10.74 | FISH |
+| local-llm に戻る | 14706 | 14687 | 1.31 | TREE |
+
+5件すべて指定語だけを回答し、MTP周期を確認。ファイルは2個、合計約832 MiB。異なる作業フォルダ間で一部だけ共通のテンプレートを部分復元する機能はない。別モデルへの実際の切り替えは未測定。
+
+画像分析の合成試験は別の一時ディレクトリで実施。448角の赤から青へ画像を替え、17266トークン中17036再利用、prompt_ms は14683から1800へ短縮。通常テキストと画像の同時送信時もそれぞれ1534と17036を復元した。短い画像試験では固定指示A→B→Aで再利用736→0→736を確認。記録は隣接する benchmark-archive/rocm/2026-12-22/ruby-9761cca/mtp1207/ の disk-real-first.log、prefix-restart.log、disk-test-full.log、verifydisk.log、testprefix.py、opentest。
+
+## 旧画像分析用の設定と検証（2026-12-15）
 
 The server supports two independent Qwen4 image-analysis snapshots in the one-slot
 device-KV configuration with an explicit `G9_PLE` file and MTP disabled.

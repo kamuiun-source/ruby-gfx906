@@ -28,11 +28,12 @@ struct Hash {
     }
 };
 
-inline std::string fingerprint(const std::string & model, int context, bool q8) {
+inline std::string fingerprint(const std::string & model, int context, bool q8, int depth, const std::string & head) {
     // Only explicit PLE files are supported. Fail closed for implicit split resolution.
     if (!getenv("G9_IMAGE_CACHE_DIR") || !getenv("G9_PLE") || !*getenv("G9_PLE")) return {};
-    json identity = {"ruby-image-v1", context, q8};
+    json identity = {"ruby-prefix-v2", context, q8, depth};
     std::vector<std::string> files = {model, "/proc/self/exe"};
+    if (depth && !head.empty()) files.push_back(head);
     for (auto name : {"G9_PLE", "G9_ATTENTION_LORA", "G9_OUTPUT_LORA"}) {
         const char * path = getenv(name);
         if (path && *path) files.emplace_back(path);

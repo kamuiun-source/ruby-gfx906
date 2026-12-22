@@ -41,4 +41,5 @@ CLAUDE.local.md
 
 # per-machine dev settings (scripts/run.sh, scripts/build.sh)
 scripts/local.env
+kcheck/
 __pycache__/

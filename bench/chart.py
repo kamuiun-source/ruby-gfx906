@@ -122,13 +122,13 @@ def chart(metric, models, t):
     title = esc(METRICS.get(metric, metric))
     o = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" font-family="{FONT}">',
          f'<title>Ruby: {title}, tok/s</title>',
-         '<desc>Ruby versus llama.cpp measured in the same session (llama.cpp-gfx906 for Qwen, upstream llama.cpp '
+         '<desc>Ruby versus llama.cpp on the same card (llama.cpp-gfx906 for Qwen, upstream llama.cpp '
          'for Inkling), one panel per model, context 0. Per-model tables: bench/README.md</desc>',
          f'<rect width="100%" height="100%" rx="8" fill="{t["bg"]}"/>',
          f'<text x="20" y="30" font-size="17" font-weight="600" fill="{t["ink"]}">{title}'
          f'<tspan dx="10" font-weight="400" font-size="14" fill="{t["ink2"]}">tok/s on one MI50 32 GB, higher is better</tspan></text>']
     lx = 20
-    for lab, col, dash in (("Ruby", t["ruby"], ""), ("llama.cpp, same session", t["fork"], ' stroke-dasharray="6 4"')):
+    for lab, col, dash in (("Ruby", t["ruby"], ""), ("llama.cpp", t["fork"], ' stroke-dasharray="6 4"')):
         o.append(f'<line x1="{lx}" y1="52" x2="{lx + 24}" y2="52" stroke="{col}" stroke-width="2"{dash}/>'
                  f'<circle cx="{lx + 12}" cy="52" r="4" fill="{col}" stroke="{t["bg"]}" stroke-width="2"/>'
                  f'<text x="{lx + 32}" y="56" font-size="12" fill="{t["ink2"]}">{lab}</text>')
@@ -174,11 +174,17 @@ def chart(metric, models, t):
 
 
 # The headline chart: the newest same-session Ruby vs llama.cpp pair for each (model, metric, context) below
-HEADLINE = [("Decode", [("UD-IQ3_XXS", "decode", 0, "Decode"), ("UD-IQ3_XXS", "decode_mtp", 0, "Decode with MTP"),
+HEADLINE = [("Decode", [("Qwen4-35B-A3B-UD-Q4_K_XL", "server_edit", 0, "Editing, MTP"),
+                        ("Qwen4-35B-A3B-UD-Q4_K_XL", "server_chat", 0, "Chat, MTP"),
+                        ("UD-IQ3_XXS", "decode", 0, "Decode"), ("UD-IQ3_XXS", "decode_mtp", 0, "Decode with MTP"),
                         ("Inkling-UD-Q4_K_XL", "decode", 0, "Decode")]),
-            ("Prefill", [("UD-IQ3_XXS", "pp512", 0, "512-token prompt"), ("UD-IQ3_XXS", "pp8192", 0, "8K-token prompt"),
+            ("Prefill", [("Qwen4-35B-A3B-UD-Q4_K_XL", "prefill", 512, "512-token prompt"),
+                         ("UD-IQ3_XXS", "pp512", 0, "512-token prompt"), ("UD-IQ3_XXS", "pp8192", 0, "8K-token prompt"),
                          ("Inkling-UD-Q4_K_XL", "prefill", 1556, "1.5K-token prompt")])]
-HEAD_NAMES = {"UD-IQ3_XXS": "Qwen3.8-27B", "Inkling-UD-Q4_K_XL": "Inkling 2 Mini"}
+HEAD_NAMES = {"Qwen4-35B-A3B-UD-Q4_K_XL": "Qwen4-35B-A3B", "UD-IQ3_XXS": "Qwen3.8-27B", "Inkling-UD-Q4_K_XL": "Inkling 2 Mini"}
+
+# Shown under the headline bars until each model has its same-session numbers (then it moves into HEADLINE)
+COMING_SOON = ["Qwen3.8-Flash-Next · two MI50s", "Qwen3.5-9B", "Bonsai 8B · 1-bit", "Ternary Bonsai 9B and 27B"]
 
 
 def headline_pairs(rows):
@@ -200,15 +206,15 @@ def headline_pairs(rows):
 
 def headline(pairs, t):
     W, PWH, HEAD, GH = 960, 480, 84, 70
-    H = HEAD + max(len(g) for _, g in pairs) * GH + 34
+    H = HEAD + max(len(g) for _, g in pairs) * GH + 34 + (44 if COMING_SOON else 0)
     o = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" font-family="{FONT}">',
          '<title>Ruby vs llama.cpp, tok/s</title>',
-         '<desc>Ruby versus llama.cpp measured in the same session on the same GGUF file (llama.cpp-gfx906 for Qwen, '
+         '<desc>Ruby versus llama.cpp on the same card and GGUF file (llama.cpp-gfx906 for Qwen, '
          'upstream llama.cpp for Inkling). Numbers and notes: bench/README.md</desc>',
          f'<rect width="100%" height="100%" rx="8" fill="{t["bg"]}"/>',
          f'<text x="24" y="32" font-size="18" font-weight="600" fill="{t["ink"]}">Ruby vs llama.cpp'
          f'<tspan dx="10" font-weight="400" font-size="14" fill="{t["ink2"]}">tok/s on one MI50 32 GB, same GGUF file, '
-         'same session; higher is better</tspan></text>']
+         'same card; higher is better</tspan></text>']
     lx = 24
     for lab, col in (("Ruby", t["ruby"]), ("llama.cpp", t["fork"])):
         o.append(f'<rect x="{lx}" y="48" width="14" height="10" rx="2" fill="{col}"/>'
@@ -233,6 +239,17 @@ def headline(pairs, t):
                 o.append(f'<rect x="{x0}" y="{by}" width="{w:.1f}" height="16" rx="3" fill="{col}"/>'
                          f'<text x="{x0 + w + 6:.1f}" y="{by + 12.5}" font-size="12" font-weight="{wt}" fill="{ink}">'
                          f'{val:.1f}</text>')
+    if COMING_SOON:
+        y = H - 30
+        o.append(f'<line x1="24" y1="{y - 22}" x2="{W - 24}" y2="{y - 22}" stroke="{t["grid"]}"/>'
+                 f'<text x="24" y="{y + 4}" font-size="12" font-weight="600" letter-spacing="1.2" fill="{t["muted"]}">COMING SOON</text>')
+        x = 132
+        for name in COMING_SOON:
+            w = 20 + 6.9 * len(name)
+            o.append(f'<rect x="{x:.0f}" y="{y - 13}" width="{w:.0f}" height="24" rx="12" fill="none" stroke="{t["ruby"]}" '
+                     f'stroke-dasharray="4 3"/><text x="{x + w / 2:.0f}" y="{y + 4}" font-size="12" font-weight="600" '
+                     f'text-anchor="middle" fill="{t["ruby"]}">{esc(name)}</text>')
+            x += w + 10
     o.append("</svg>")
     return "\n".join(o)
 
@@ -294,13 +311,13 @@ def page(data, rows):
                 "|---|--:|--:|--:|--:|---|")
     o = ["# Benchmarks", "",
          "Ruby on one **Instinct MI50 32 GB**, in tokens a second (higher is better). Where a result has a llama.cpp",
-         "number, both were measured in the same session on the same GGUF file: llama.cpp-gfx906 (llama.cpp with the",
+         "number, both were measured on the same card and GGUF file, in the same session unless the run's note says otherwise: llama.cpp-gfx906 (llama.cpp with the",
          "[mi50-playground](https://github.com/G0ldd1/mi50-playground) gfx906 kernels) for Qwen, upstream llama.cpp for",
          "the Inkling family. KLD is the mean KL divergence of Ruby's output against a llama.cpp reference (lower is",
          "closer; 0 is identical). The Measured column gives the date, the commit and the GPU power cap.", "",
          "> Generated by [`chart.py`](chart.py) from [`results.csv`](results.csv). Edit the CSV, not this page.", ""]
     if headline_pairs(rows):
-        o += picture("headline", "Ruby vs llama.cpp: decode and prefill speed, same session")
+        o += picture("headline", "Ruby vs llama.cpp: decode and prefill speed, same card and file")
     o += ["## Latest, per model", ""]
     for model in models:
         mrows = [r for r in rows if r["model"] == model]
@@ -344,7 +361,8 @@ def page(data, rows):
 def main():
     data = load()
     os.makedirs(OUT, exist_ok=True)
-    for metric in [m for m in METRICS if m in data] + sorted(m for m in data if m not in METRICS):
+    # one chart per metric only on request (CHART_ALL=1): no page shows them, only the headline chart below
+    for metric in ([m for m in METRICS if m in data] + sorted(m for m in data if m not in METRICS)) if os.environ.get("CHART_ALL") else []:
         for theme, t in THEMES.items():
             with open(os.path.join(OUT, f"{metric}-{theme}.svg"), "w", encoding="utf-8", newline="\n") as f:
                 f.write(chart(metric, data[metric], t))

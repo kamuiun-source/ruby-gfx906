@@ -1,5 +1,7 @@
 # Qwen4 DFlash2
 
+See [the upstream integration notes](ruby-upstream-9761cca.md) for native `--dflash`, slots and the compatibility path below.
+
 ## Startup settings
 
 The minimum configuration sets `G9_DFLASH2` to the RadixArk Qwen4-35B-A3B DFlash2
@@ -22,7 +24,7 @@ batches can occur at the generation limit.
 | --- | --- | --- |
 | `G9_HC_BF16_FUSE` | Off | Enables eligible BF16 HyperConnections fusion and is required by the six-row BF16 setting. |
 | `G9_HC_BF16_FUSE_NT6` | Off | Set to `1` with `G9_HC_BF16_FUSE=1` to enable six-row BF16 weight sharing. |
-| `G9_Q8_0_MV_NT6` | Off | Set to `1` to enable six-row V4 Q8_0 weight sharing. |
+| `G9_MV_NC6` | On | Upstream five- and six-row V4 Q8_0 weight sharing. |
 | `G9_HC_Q8_UP_SHARE` | Off | Set to `1` at startup to share the Q8_0 HyperConnections up weights across pairs of tokens in four- and six-row DFlash2 verification. Requires the existing Q8_0 fused mixer (`G9_HC_FUSE`, on by default). |
 
 For diagnostics, `G9_HC_BF16_FUSE_LOG=1` adds BF16 dispatch logging,
@@ -48,15 +50,14 @@ existing target configuration:
 
 ```sh
 G9_DFLASH2="$draft" G9_DFLASH2_DEPTH=5 \
-  G9_HC_BF16_FUSE=1 G9_HC_BF16_FUSE_NT6=1 G9_Q8_0_MV_NT6=1 \
+  G9_HC_BF16_FUSE=1 G9_HC_BF16_FUSE_NT6=1 G9_MV_NC6=1 \
   build/bin/g9-server "$target" --ctx 131072 --kv f16 --no-think
 ```
 
 In Docker, pass each selected variable with `-e` before the image and
 mount the draft GGUF. Keep existing target settings such as `G9_PLE` for split
 models. DFlash2 requires the HIP ggml backend and runs with one server
-slot. Omit `--mtp`. On the server, temperature-zero text requests use
-DFlash2. Requests with images or positive temperature use plain decode.
+slot. Omit `--mtp`. The server supports greedy and sampled text requests. Images and grammar-constrained requests use plain decode.
 DFlash2 computes the cutoff over the selector's candidates for the
 current predecessor, using the same greedy calculation as llama.cpp.
 It stops adding candidates at the first value below the cutoff. The
@@ -105,7 +106,7 @@ before starting Ruby. With Docker, pass each variable using `-e`.
 # Both model profiles
 export G9_PLE="$ple" G9_DFLASH2="$draft" G9_DFLASH2_DEPTH=5
 export G9_PCHUNK=2048 G9_HC_BF16_FUSE=1 G9_HC_BF16_FUSE_NT3=1
-export G9_HC_BF16_FUSE_NT6=1 G9_Q8_0_MV_NT6=1
+export G9_HC_BF16_FUSE_NT6=1 G9_MV_NC6=1
 ```
 
 For Soya MXFP4, enable the measured MoE paths.
@@ -250,15 +251,9 @@ For prose it measured 27.15 ms/cycle off and 25.08 ms/cycle on.
 
 ## Six-token Q8_0 matvec weight sharing
 
-Set `G9_Q8_0_MV_NT6=1` before startup to share V4 Q8_0 matrix weights
-across the six verification rows used at DFlash2 width 5. The flag
-defaults to off. For Docker, pass `-e G9_Q8_0_MV_NT6=1` before the
-image name. It is independent of the BF16 HyperConnections flags.
-
-The fused launch keeps the existing Q8_1 inputs, the split-K
-partition and the FP32 accumulation order for each row. Short
-verification batches, ROW layout and the generic, single-column or
-legacy matvec overrides use their current paths.
+Upstream `G9_MV_NC6` is on by default at startup. The old
+`G9_Q8_0_MV_NT6` switch was removed. The results below refer to
+the earlier fork implementation.
 
 With the six-token BF16 HyperConnections fusion enabled in both arms,
 the numerical check used the same 128 input token IDs. Across 170

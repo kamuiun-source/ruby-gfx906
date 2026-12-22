@@ -15,6 +15,7 @@
 #     -p 127.0.0.1:8080:8080 -v ~/models:/models -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf ruby
 #
 # Settings are env vars, read by docker/entrypoint.sh: MODEL, CTX, MTP, KV, MMPROJ, SLOTS, PORT, API_KEY, ALIAS, ARGS.
+# Model management: docker run ... ruby pull qwen4 | list | serve (docs/models.md).
 
 FROM mixa3607/rocm-gfx906:7.14-complete@sha256:2dfc7673bc16a68ad1b3b72d4e9ec9304f335f8a41c037143e58f1541538b3ae AS toolchain
 
@@ -34,6 +35,8 @@ ARG BUILD_JOBS=
 LABEL org.opencontainers.image.source="https://github.com/G0ldd1/ruby-gfx906" \
       org.opencontainers.image.description="Ruby: LLM inference engine for AMD gfx906 GPUs (MI50, MI60, Radeon VII)" \
       org.opencontainers.image.licenses="MIT"
+# ffmpeg / ffprobe: video input (docs/video.md; llama.cpp mtmd decodes video through them)
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/ruby
 COPY CMakeLists.txt ./
 COPY third_party third_party
@@ -42,13 +45,27 @@ COPY tools tools
 RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
       -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm -DRUBY_PORTABLE=${RUBY_PORTABLE} \
+      -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx906 -DGPU_TARGETS=gfx906 \
     && ninja -C build ${BUILD_JOBS:+-j$BUILD_JOBS} g9-server g9-gen g9-info \
     && cp build/bin/g9-server build/bin/g9-gen build/bin/g9-info /usr/local/bin/ \
     && rm -rf build
 
+# per-model kernel tables, looked up at <exe dir>/../tune
+COPY tune /usr/local/tune
 COPY docker/entrypoint.sh /usr/local/bin/ruby-entrypoint
-RUN chmod +x /usr/local/bin/ruby-entrypoint
+# Ruby-Harness, the terminal chat: docker exec -it <container> ruby-harness (or chat)
+COPY harness /tmp/ruby_harness
+RUN python3 /tmp/ruby_harness/build_pyz.py /usr/local/share/ruby/ruby-harness.pyz && rm -rf /tmp/ruby_harness \
+    && chmod +x /usr/local/bin/ruby-entrypoint \
+    && ln -s ruby-entrypoint /usr/local/bin/ruby-harness && ln -s ruby-entrypoint /usr/local/bin/chat
+# model management (docs/models.md): ruby pull / list / add / remove / serve
+COPY scripts/ruby.py scripts/ruby_router.py models/manifest.json /usr/local/lib/ruby/
+RUN chmod +x /usr/local/lib/ruby/ruby.py && ln -s /usr/local/lib/ruby/ruby.py /usr/local/bin/ruby
 
+# reported by GET /v1/diag (bug reports): docker build --build-arg RUBY_VERSION=2.0.0 --build-arg RUBY_COMMIT=$(git rev-parse --short HEAD)
+ARG RUBY_VERSION=dev
+ARG RUBY_COMMIT=
+ENV RUBY_VERSION=${RUBY_VERSION} RUBY_COMMIT=${RUBY_COMMIT}
 ENV HOME=/tmp
 EXPOSE 8080
 VOLUME /models

@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "parsers.h"
 
 common_chat_params common_chat_params_init_qwen3_coder(const common_chat_template &          tmpl,
@@ -75,8 +76,10 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
         auto generation_prompt = p.literal(GEN_PREFIX);
 
         // The template strips the newline before </think>, so leave it out of the reasoning
-        auto think_body  = p.until_one_of({ "\n</think>", "</think>", "<tool_call>" });
-        auto think_close = p.literal("\n</think>") | p.literal("</think>") | p.peek(p.literal("<tool_call>"));
+        // ruby: a call ends an unclosed think block only with its <function= line; a thought that just names <tool_call>
+        // ended the reasoning, and the real call after </think> came out as text
+        auto think_body  = p.until_one_of({ "\n</think>", "</think>", "<tool_call>\n<function=" });
+        auto think_close = p.literal("\n</think>") | p.literal("</think>") | p.peek(p.literal("<tool_call>\n<function="));
 
         auto reasoning_extracted = p.optional("<think>" + p.space() + p.reasoning(think_body) + think_close);
         auto reasoning_skipped   = p.optional("<think>" + p.space() + think_body + think_close);
@@ -98,8 +101,16 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
         // Tool call parser
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
             auto arg_close  = p.tool_arg_close(p.literal("\n</parameter>\n"));
+            // ruby: a string value ends at a </parameter> line followed by the next parameter or the end of the function,
+            // so a value that itself holds a </parameter> line (an XML file, a note about this format) still parses.
+            // Upstream ended it at the first such line: the rest failed the call, and the reply came out as text.
+            // The grammar (the ac delimiter) is unchanged; the sampler lets go of it at such a line (release_if_cut).
+            // The close looks ahead too: streamed, "...\n</parameter>\n</" must not close the value before the next bytes
+            // tell </function> from </a> (a closed value cannot grow: the client would get a cut-off argument).
+            auto arg_close_str = p.tool_arg_close(p.literal("\n</parameter>\n") + p.peek(p.literal("<parameter=") | p.literal("</function>")));
             auto arg_string = p.rule("xml-arg-string",
-                p.ac(p.tool_arg_string_value(p.until("\n</parameter>\n")) + arg_close, "\n</parameter>\n"));
+                p.ac(p.tool_arg_string_value(p.until_one_of({ "\n</parameter>\n<parameter=", "\n</parameter>\n</function>" })) +
+                     arg_close_str, "\n</parameter>\n"));
 
             auto tool_choice = p.choice();
             foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
@@ -118,7 +129,10 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
 
                     auto arg_value = p.eps();
                     if (!types.has(common_chat_schema::TYPE_STRING)) {
-                        arg_value = p.tool_arg_json_value(p.schema(p.json(), rule_name + "-schema", doc, *param.schema)) + arg_close;
+                        auto value = p.schema(p.json(), rule_name + "-schema", doc, *param.schema);
+                        // Qwen also emits Python booleans; the mapper already normalizes them.
+                        if (param.schema->kind() == common_chat_schema::KIND_BOOLEAN) value = value | p.python_bool();
+                        arg_value = p.tool_arg_json_value(value) + arg_close;
                     } else if (types.is_only(common_chat_schema::TYPE_STRING)) {
                         arg_value = arg_string;
                     } else {
@@ -148,11 +162,48 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
                     (param.required ? required_args : optional_args).push_back(arg_rule);
                 });
 
-                // Accept required arguments in any order, as Qwen does not always adhere to the
-                // order provided.
-                auto args = p.permute("tool-" + std::to_string(tool_index) + "-args", required_args);
-                if (!optional_args.empty()) {
-                    args = args + p.zero_or_more(p.choice(optional_args));
+                // ruby: all arguments in any order. Upstream takes the required ones in any order but the optional ones only
+                // after them; Qwen does write an optional one first (read: offset before path), which failed the whole call,
+                // and a streaming client got it with half its arguments. Ruby samples without a grammar.
+                // ruby: each argument at most once and every required one before </function> (2.1.3 took any number of
+                // any of them, so a call missing a required argument, or with one twice, passed the grammar and the
+                // parser). The rules track which arguments the call has: with at most G9_ARGS_SET_MAX (8) arguments every
+                // one of them (a rule a subset); with more, the required ones only (at most 8 of them; the optional ones
+                // any number of times, as before); past that, as before. G9_ARGS_SET_MAX=0: as before for every tool.
+                static const int set_max = getenv("G9_ARGS_SET_MAX") ? atoi(getenv("G9_ARGS_SET_MAX")) : 8;
+                std::vector<common_peg_parser> all_args = required_args;
+                all_args.insert(all_args.end(), optional_args.begin(), optional_args.end());
+                const int n_req = (int) required_args.size(), n_all = (int) all_args.size();
+                auto args = all_args.empty() ? p.eps() : p.zero_or_more(p.choice(all_args));
+                if (set_max > 0 && n_all > 0 && n_all <= set_max) {
+                    // S(m): the arguments not in m, each once, any order; may end once m holds every required one
+                    // (bits 0..n_req-1). Built from the full set down, so each rule names only rules made before it.
+                    const unsigned full = (1u << n_all) - 1, req = (1u << n_req) - 1;
+                    std::vector<common_peg_parser> S(full + 1, p.eps());
+                    for (int m = (int) full; m >= 0; --m) {
+                        auto alt = p.choice();
+                        for (int a = 0; a < n_all; ++a)
+                            if (!(m & (1u << a))) alt |= all_args[a] + S[m | (1u << a)];
+                        // may end here: optional, not an empty alternative (GBNF reads "a | " then a newline as one rule)
+                        const bool done = ((unsigned) m & req) == req;
+                        S[m] = (unsigned) m == full ? p.eps()
+                             : p.rule("tool-" + std::to_string(tool_index) + "-args-" + std::to_string(m), done ? p.optional(alt) : alt);
+                    }
+                    args = S[0];
+                } else if (set_max > 0 && n_req > 0 && n_req <= set_max) {
+                    // T(m): any number of optional arguments, then (m short of the required ones) one required one not in m
+                    // and T of the larger set; once m holds them all, optional ones only
+                    const unsigned req = (1u << n_req) - 1;
+                    auto opt = optional_args.empty() ? p.eps() : p.zero_or_more(p.choice(optional_args));
+                    std::vector<common_peg_parser> T(req + 1, p.eps());
+                    T[req] = p.rule("tool-" + std::to_string(tool_index) + "-args-done", opt);
+                    for (int m = (int) req - 1; m >= 0; --m) {
+                        auto alt = p.choice();
+                        for (int a = 0; a < n_req; ++a)
+                            if (!(m & (1u << a))) alt |= required_args[a] + T[m | (1u << a)];
+                        T[m] = p.rule("tool-" + std::to_string(tool_index) + "-args-" + std::to_string(m), opt + alt);
+                    }
+                    args = T[0];
                 }
 
                 auto func = p.tool(p.tool_open("<function=" + p.tool_name(p.literal(name)) + ">\n") +

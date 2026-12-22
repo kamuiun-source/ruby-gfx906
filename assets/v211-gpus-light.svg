@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 250" width="960" height="250" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<title>Ruby 2.1.1 on two GPUs: one Qwen4 chat on both cards reads 1607 to 1958 tok/s, writes chat 158 to 175 and edits 298 to 367 tok/s; a copy on each card writes 563 tok/s with 8 chats</title>
+<rect x="0.5" y="0.5" width="959" height="249" rx="8" fill="#FCFCFB" stroke="#E1E0D9"/>
+<rect x="0" y="0" width="6" height="250" rx="3" fill="#D4143F"/>
+<text x="28" y="38" font-size="12" font-weight="600" letter-spacing="1.2" fill="#D4143F">NEW IN RUBY 2.1.1</text>
+<text x="28" y="70" font-size="28" font-weight="700" fill="#0B0B0B">One chat, faster on two cards</text>
+<text x="932" y="38" font-size="13" text-anchor="end" fill="#52514E">Qwen4-35B-A3B · two MI50 32 GB · release image</text>
+<rect x="28" y="92" width="214" height="118" rx="6" fill="#F4F3EF"/>
+<text x="46" y="120" font-size="13" font-weight="600" fill="#52514E">Reading an 8K prompt</text>
+<text x="46" y="164" fill="#0B0B0B"><tspan font-size="40" font-weight="700">1958</tspan><tspan font-size="15" font-weight="600" fill="#52514E" dx="6">tok/s</tspan></text>
+<text x="46" y="192" font-size="12" fill="#898781">one card 1607 tok/s</text>
+<text x="226" y="192" font-size="14" font-weight="700" text-anchor="end" fill="#1A7F4B">+22 %</text>
+<rect x="254" y="92" width="214" height="118" rx="6" fill="#F4F3EF"/>
+<text x="272" y="120" font-size="13" font-weight="600" fill="#52514E">Chat</text>
+<text x="272" y="164" fill="#0B0B0B"><tspan font-size="40" font-weight="700">175</tspan><tspan font-size="15" font-weight="600" fill="#52514E" dx="6">tok/s</tspan></text>
+<text x="272" y="192" font-size="12" fill="#898781">one card 158 tok/s</text>
+<text x="452" y="192" font-size="14" font-weight="700" text-anchor="end" fill="#1A7F4B">+11 %</text>
+<rect x="480" y="92" width="214" height="118" rx="6" fill="#F4F3EF"/>
+<text x="498" y="120" font-size="13" font-weight="600" fill="#52514E">Edits</text>
+<text x="498" y="164" fill="#0B0B0B"><tspan font-size="40" font-weight="700">367</tspan><tspan font-size="15" font-weight="600" fill="#52514E" dx="6">tok/s</tspan></text>
+<text x="498" y="192" font-size="12" fill="#898781">one card 298 tok/s</text>
+<text x="678" y="192" font-size="14" font-weight="700" text-anchor="end" fill="#1A7F4B">+23 %</text>
+<rect x="706" y="92" width="214" height="118" rx="6" fill="#F4F3EF"/>
+<text x="724" y="120" font-size="13" font-weight="600" fill="#52514E">8 chats, a copy on each</text>
+<text x="724" y="164" fill="#0B0B0B"><tspan font-size="40" font-weight="700">563</tspan><tspan font-size="15" font-weight="600" fill="#52514E" dx="6">tok/s</tspan></text>
+<text x="724" y="192" font-size="12" fill="#898781">in total</text>
+<text x="28" y="234" font-size="13" fill="#52514E">One chat on both cards: G9_RSPLIT=0,1 · a copy on each card: G9_CARDS=0,1 · both optional, off by default, same replies as on one card</text>
+</svg>

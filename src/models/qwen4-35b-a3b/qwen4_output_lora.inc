@@ -55,8 +55,3 @@ void Qwen35::q4_add_output_lora(const float * hidden, float * logits, int rows, 
     k_q4_lora_add<<<dim3((count + 255) / 256, rows), 256, 0, st_>>>(
         lora.b.as<__half>(), lora.projected.as<float>(), logits, c_.n_vocab, count, count, lora.rank, lora.scale);
 }
-
-void Qwen35::q4_output(const float * hidden, float * logits, int rows) {
-    mv(q4_lm(f_), hidden, c_.n_embd, logits, rows);
-    q4_add_output_lora(hidden, logits, rows, c_.n_vocab);
-}

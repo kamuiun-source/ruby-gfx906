@@ -6,6 +6,9 @@
 // MoE -> combine; h (the MTP input) = R; the final mixer output_hc_* -> lm head. Phase 1 runs the attention layers dense,
 // which is upstream's QSA exactly while a token sees at most idx_topk / idx_pool complete blocks (<= 2051 tokens).
 
+
+#include "rs_hc.inc"   // G9_RS_HC: k_rshc_f in place of k_q4_hcf<3>
+
 // hinj_ holds two halves (the fused mixer reads the previous inject from one and writes the new one to the other); the
 // half with the latest inject
 float * Qwen35::q4_inj() { return hinj_.as<float>() + (size_t) hinj_p_ * (hinj_.n / 8); }
@@ -13,6 +16,9 @@ float * Qwen35::q4_inj() { return hinj_.as<float>() + (size_t) hinj_p_ * (hinj_.
 // G9_HC_FUSE (default 1): the 2-launch mixer (k_q4_hcdown + k_q4_hcup) where it applies; 0: the 5-launch one.
 // G9_HC_DM: down split-K partials a stream (default 3: 12 partials)
 static bool q4_hc_fuse() { static const bool on = !getenv("G9_HC_FUSE") || atoi(getenv("G9_HC_FUSE")) != 0; return on; }
+static bool q4_hc_b() { static const bool on = !getenv("G9_HC_B") || atoi(getenv("G9_HC_B")) != 0; return on; }   // q4-slotsmax
+// the kernels that read a weight once for all columns: a decode_batch step's and (G9_VERIFY_B, default 1) the MTP verify's
+static bool q4_cols() { static const bool v = !getenv("G9_VERIFY_B") || atoi(getenv("G9_VERIFY_B")) != 0; return v || g_q4_slots; }
 static int q4_hc_dm() { static const int m = getenv("G9_HC_DM") ? std::max(1, std::min(4, atoi(getenv("G9_HC_DM")))) : 3; return m; }
 
 #include "qwen4_hc_bf16.inc"
@@ -33,18 +39,74 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         const int64_t ps = (int64_t) nt * NL;
         float * io = q4_inj(), * inw = hinj_.as<float>() + (size_t) (hinj_p_ ^ 1) * (hinj_.n / 8);
         const float * nw = Vv(p + "norm.weight");
-        const dim3 gd((unsigned) Wd.L.n_rg, 4 * m, nt), gu(E / 64, nt);
+        // hcc_ (decode_batch): columns a block (weights read once for them); 1 everywhere else
+        const int Cw = nt > 1 ? std::min(hcc_, nt) : 1, C = Cw >= 8 ? 8 : Cw >= 4 ? 4 : Cw >= 2 ? 2 : 1, nz = (nt + C - 1) / C;
+        const dim3 gd((unsigned) Wd.L.n_rg, 4 * m, nz), gu(E / 64, nz);
         float * hl = hli_.as<float>(), * sc = hxn_.as<float>(), * xo = xn_.as<float>();
         block_q8_1 * qo = (block_q8_1 *) q8_.p;
         float * inn = inject ? inw : nullptr;
+#define Q4_HC_CASE(M_, C_) \
+            k_q4_hcdown<M_, C_><<<gd, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, R, bo, io, nw, hl, ps, NL, sc, c.eps, nt); \
+            if (C_ != 1 || !try_q4_hc_q8_up_share<4 * M_>(o_.dflash_verify, nt, Wu, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, st_)) \
+                k_q4_hcup<4 * M_, C_><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
+#define Q4_HC_M(M_) case M_: if (C >= 8) { Q4_HC_CASE(M_, 8) } else if (C >= 4) { Q4_HC_CASE(M_, 4) } else if (C >= 2) { Q4_HC_CASE(M_, 2) } \
+                             else { Q4_HC_CASE(M_, 1) } break;
+        // G9_HC_P=2: nt > 1 columns side by side, 2 a block (k_q4_hcdown_p / k_q4_hcup_p; each column's numbers are C = 1's)
+        static const int hp = getenv("G9_HC_P") ? atoi(getenv("G9_HC_P")) : 0;
+        static const bool hf = !getenv("G9_HC_F") || atoi(getenv("G9_HC_F")) != 0;   // one column: k_q4_hcf (one launch); G9_HC_F=0 off
+        // Opt in on layer splits, keeping shared streams on the existing path.
+        static const bool layer_hc = getenv("G9_LAYER_HC") && atoi(getenv("G9_LAYER_HC")) != 0;
+        if (hf && !card_shared && nt == 1 && m == 3 && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60) {
+            if (!rs_hc_f(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg, R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo, st_))
+            k_q4_hcf<3><<<dim3((unsigned) Wd.L.n_rg * 12), 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg,
+                R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo);
+        } else if (q4_cols() && nt > 1 && nt <= 8 && m == 3 && q4_hc_b()) {
+            // q4-slotsmax: the down half for all B columns at once (k_hc_norm_b + k_hc_down_b, qwen4_slots.inc), then k_q4_hcup
+            block_q8_1 * yqd = (block_q8_1 *) hgate_.p;   // [nt][hc][E / 32] q8_1 (hgate_ is the unfused path's; not used here)
+            static const int fn = getenv("G9_HC_FN") ? atoi(getenv("G9_HC_FN")) : 3;   // most columns it takes: from 4 (two cards) or 5 the launches below are faster
+            if (nt <= fn && inject && !card_shared && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg == 5) {
+#define Q4_FN(N_) case N_: k_hcfn<N_><<<60, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, \
+                    c.eps, (block_q8_1 *) q8b_.p, xo, qo); break;
+                if (!rs_hc_fn(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, c.eps,
+                              (block_q8_1 *) q8b_.p, xo, qo, st_))
+                switch (nt) { Q4_FN(2) Q4_FN(3) Q4_FN(4) Q4_FN(5) Q4_FN(6) Q4_FN(7) default: Q4_FN(8) }
+#undef Q4_FN
+                hinj_p_ ^= 1;
+                q8_src_ = xn_.as<float>();
+                return;
+            }
+            k_hc_norm_b<<<dim3(Q4_HC, nt), 256, 0, st_>>>(R, bo, io, nw, yqd, sc, c.eps);
+            const dim3 gdb((unsigned) Wd.L.n_rg, 12);
+            if (nt <= 2) k_hc_down_b<3, 2><<<gdb, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, yqd, hl, ps, NL, nt);
+            else if (nt <= 4) k_hc_down_b<3, 4><<<gdb, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, yqd, hl, ps, NL, nt);
+            else k_hc_down_b<3, 8><<<gdb, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, yqd, hl, ps, NL, nt);
+            // the up half stays k_q4_hcup (its C columns a block: grid (E / 64, nz) keeps the CUs busy; one block for all
+            // columns was 40 us a mixer at B = 8 against 27)
+            // G9_HC_UH = columns a block of k_hc_up_h (2 blocks a CU; default 2), 0: k_q4_hcup
+            static const int uh = getenv("G9_HC_UH") ? atoi(getenv("G9_HC_UH")) : 2;
+            if (uh > 0) {
+                const int nc = uh >= 8 ? 8 : uh >= 4 ? 4 : 2;
+                const dim3 gh(E / 64, (nt + nc - 1) / nc);
+                if (nc == 8) k_hc_up_h<12, 8><<<gh, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
+                else if (nc == 4) k_hc_up_h<12, 4><<<gh, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
+                else k_hc_up_h<12, 2><<<gh, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
+            } else if (C >= 8) k_q4_hcup<12, 8><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
+            else if (C >= 4) k_q4_hcup<12, 4><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
+            else if (C >= 2) k_q4_hcup<12, 2><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
+            else k_q4_hcup<12, 1><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
+        } else if (hp == 2 && nt > 1) {
+            const unsigned nz2 = (unsigned) ((nt + 1) / 2);
+            const dim3 gd2((unsigned) Wd.L.n_rg, 4 * m, nz2), gu2(E / 64, nz2);
+#define Q4_HCP(M_) case M_: k_q4_hcdown_p<M_, 2><<<gd2, 512, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, R, bo, io, nw, hl, ps, NL, sc, c.eps, nt); \
+                k_q4_hcup_p<4 * M_, 2><<<gu2, 512, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt); break;
+            switch (m) { Q4_HCP(1) Q4_HCP(2) Q4_HCP(3) default: Q4_HCP(4) }
+#undef Q4_HCP
+        } else
         switch (m) {
-#define Q4_HC_CASE(M_) case M_: \
-            k_q4_hcdown<M_><<<gd, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, R, bo, io, nw, hl, ps, NL, sc, c.eps); \
-            if (!try_q4_hc_q8_up_share<4 * M_>(o_.dflash_verify, nt, Wu, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, st_)) \
-                k_q4_hcup<4 * M_><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo); break;
-        Q4_HC_CASE(1) Q4_HC_CASE(2) Q4_HC_CASE(3) default: Q4_HC_CASE(4)
-#undef Q4_HC_CASE
+        Q4_HC_M(1) Q4_HC_M(2) Q4_HC_M(3) default: Q4_HC_M(4)
         }
+#undef Q4_HC_M
+#undef Q4_HC_CASE
         if (inject) hinj_p_ ^= 1;
         q8_src_ = xn_.as<float>();
         return;
@@ -76,7 +138,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
 
 float * Qwen35::q4_stage(int which, int n) {
     if (!pin_) {
-        pin_cap_ = std::max(verify_capacity(), pm_);
+        pin_cap_ = std::max<int>({(int) NMAX, (int) BMAX, pm_});
         G9_CK(hipHostMalloc((void **) &pin_, (size_t) 2 * pin_cap_ * c_.n_embd * 4, hipHostMallocDefault));
         G9_CK(hipEventCreateWithFlags(&pin_ev_, hipEventDisableTiming));
         G9_CK(hipEventRecord(pin_ev_, st_));
@@ -114,9 +176,11 @@ struct Q4HostTime {
     ~Q4HostTime() { if (calls) fprintf(stderr, "qwen4 ple gather: %ld calls %ld tokens %.3f ms (%.4f ms a token; max call %.3f ms)\n", calls, toks, ms, ms / toks, mx); }
 };
 static Q4HostTime q4_ht;
+static std::atomic<int64_t> q4_table_us{0};
+double Qwen35::table_ms() { return q4_table_us.load() * 1e-3; }
 
 // the table rows of token i of ple_all_ (NP predecessors first): row of head h at rows[h], h < (ngram - 1) heads_per
-static void q4_ple_rows(const QwenConfig & c, const std::vector<int64_t> & all, int i, int64_t * rows) {
+static void q4_ple_rows(const QwenConfig & c, const int64_t * all, int i, int64_t * rows) {
     const int NP = c.ple_ngram - 1, per = c.ple_heads_per;
     const int64_t eos = c.ple_eos;
     int64_t ctx[8];
@@ -145,6 +209,20 @@ static bool q4_ple_pf() {
     return on;
 }
 
+// asks for the pages of the rows of tokens i0 .. i1 - 1 of all (NP predecessors first)
+static void q4_ple_want(const QwenConfig & c, const TensorInfo & t, const uint8_t * base, const int64_t * all, int i0, int i1) {
+    const size_t rb = ggml_row_size(t.type, c.ple_dim), pg = 4096;
+    const int nh = (c.ple_ngram - 1) * c.ple_heads_per;
+    int64_t rows[64];
+    for (int i = i0; i < i1; ++i) {
+        q4_ple_rows(c, all, i, rows);
+        for (int h = 0; h < nh; ++h) {
+            const uintptr_t a = (uintptr_t) (base + (size_t) rows[h] * rb), a0 = a & ~(uintptr_t) (pg - 1);
+            madvise((void *) a0, (a + rb - a0 + pg - 1) & ~(uintptr_t) (pg - 1), MADV_WILLNEED);
+        }
+    }
+}
+
 void Qwen35::ple_prep(const int32_t * toks, int n) {
     const QwenConfig & c = c_;
     const int NP = c.ple_ngram - 1;
@@ -152,20 +230,33 @@ void Qwen35::ple_prep(const int32_t * toks, int n) {
     for (int j = 0; j < NP; ++j) ple_all_[j] = ptok_[j];
     for (int i = 0; i < n; ++i) ple_all_[NP + i] = toks && toks[i] >= 0 ? toks[i] : c.ple_img;
     ple_n_ = n;
-    if (q4_ple_pf() && pemb_t_ && n <= 64) {   // decode / forward_n (a prefill chunk's gather is long anyway)
-        const GGUFFile & pf = pf_ ? *pf_ : f_;
-        const uint8_t * base = pf.data(*pemb_t_);
-        const size_t rb = ggml_row_size(pemb_t_->type, c.ple_dim), pg = 4096;
-        const int nh = (c.ple_ngram - 1) * c.ple_heads_per;
-        int64_t rows[64];
-        for (int i = 0; i < n; ++i) {
-            q4_ple_rows(c, ple_all_, i, rows);
-            for (int h = 0; h < nh; ++h) {
-                const uintptr_t a = (uintptr_t) (base + (size_t) rows[h] * rb), a0 = a & ~(uintptr_t) (pg - 1);
-                madvise((void *) a0, (a + rb - a0 + pg - 1) & ~(uintptr_t) (pg - 1), MADV_WILLNEED);
-            }
-        }
+    if (pla_need_) return;   // a prefill chunk: ple_ahead's thread asks
+    if (q4_ple_pf() && pemb_t_ && n <= 64) {
+        const auto t0 = std::chrono::steady_clock::now();
+        q4_ple_want(c, *pemb_t_, (pf_ ? *pf_ : f_).data(*pemb_t_), ple_all_.data(), 0, n);
+        q4_table_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
     }
+}
+
+// G9_PLE_AHEAD (default 1): a prompt's table rows are asked for in one go by a host thread as its reading starts. Cold rows
+// (measured, a QLC NVMe, 16 rows a token): 11 ms a token as page faults, 0.1 ms asked for ahead.
+bool Qwen35::ple_ahead(const int32_t * toks, int n, PleAhead & ah) {
+    static const bool on = q4_ple_pf() && (!getenv("G9_PLE_AHEAD") || atoi(getenv("G9_PLE_AHEAD")) != 0);
+    if (!on || !pemb_t_ || c_.ple_layer < 0) return false;
+    const int NP = c_.ple_ngram - 1;
+    PleAhead * a = &ah;
+    a->all.resize((size_t) NP + n);
+    for (int j = 0; j < NP; ++j) a->all[j] = ptok_[j];
+    for (int i = 0; i < n; ++i) a->all[NP + i] = toks[i] >= 0 ? toks[i] : c_.ple_img;
+    const uint8_t * base = (pf_ ? *pf_ : f_).data(*pemb_t_);
+    a->t = std::thread([this, a, n, base] {
+        for (int i = 0; i < n && !a->stop; i += 32) {
+            const int e = std::min(n, i + 32);
+            q4_ple_want(c_, *pemb_t_, base, a->all.data(), i, e);
+            a->at = e;
+        }
+    });
+    return true;
 }
 
 void Qwen35::ple_gather() {
@@ -177,8 +268,11 @@ void Qwen35::ple_gather() {
     const size_t rb = ggml_row_size(pemb_t_->type, PD);
     const auto * tr = ggml_get_type_traits(pemb_t_->type);
     int64_t rows[64];
-    for (int i = 0; i < n; ++i) {
-        q4_ple_rows(c, ple_all_, i, rows);
+    const int NP = c.ple_ngram - 1;
+    if (pla_need_) while (pla_->at < pla_need_) std::this_thread::sleep_for(std::chrono::microseconds(50));
+    for (int i = 0; i < n; ++i) {   // decode_batch (ple_B_): column i's own window
+        if (ple_B_) q4_ple_rows(c, ple_bat_.data() + (size_t) i * (NP + 1), 0, rows);
+        else q4_ple_rows(c, ple_all_.data(), i, rows);
         for (int h = 0; h < nh; ++h) {
             float * dst = prow_.data() + (size_t) i * E + (size_t) h * PD;
             const uint8_t * src = base + (size_t) rows[h] * rb;
@@ -188,8 +282,9 @@ void Qwen35::ple_gather() {
     }
     // TODO(perf): random 72-byte reads from an 11.5 GB mmap; upstream prefetches the rows (llama_prefetch_rows)
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    q4_table_us += (int64_t) (ms * 1e3);
     q4_ht.ms += ms; q4_ht.mx = std::max(q4_ht.mx, ms); ++q4_ht.calls; q4_ht.toks += n;
-    ple_n_ = 0;
+    ple_n_ = 0; ple_B_ = 0;
     float * pin = q4_stage(1, n);   // the embedding upload of this token / chunk (queued first) has to be done
     if (pin) {
         memcpy(pin, prow_.data(), (size_t) n * E * 4);
@@ -198,7 +293,7 @@ void Qwen35::ple_gather() {
     } else G9_CK(hipMemcpyAsync(pemb_.p, prow_.data(), (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
 }
 
-void Qwen35::ple_apply(int nt) {
+void Qwen35::ple_apply(int nt, const int * slots) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, HW = c.hcw(), HN = (c.ple_conv - 1) * c.ple_ngram;
     const std::string p = L(c.ple_layer, "ple_");
@@ -207,17 +302,31 @@ void Qwen35::ple_apply(int nt) {
     mv(p + "value.weight", pemb_.as<float>(), E, pval_.as<float>(), nt);
     k_ple_gate<256><<<dim3(c.hc, nt), 256, 0, st_>>>(pkey_.as<float>(), pval_.as<float>(), hres_.as<float>(), Vv(p + "norm_key.weight"),
         Vv(p + "norm_query.weight"), Vv(p + "norm_conv.weight"), pg_.as<float>(), pn_.as<float>(), E, c.eps);
+    if (slots) {   // decode_batch: each column's conv over its own slot's history
+        const int keep = slot_;
+        for (int b = 0; b < nt; b += vc_) {
+            use_slot(slots[b]);
+            const size_t o = (size_t) b * HW;
+            k_ple_conv<<<(HW + 255) / 256, 256, 0, st_>>>(pn_.as<float>() + o, pg_.as<float>() + o, pconv_.as<float>() + (size_t) pcp_ * HN * HW,
+                Vv(p + "conv1d.weight"), hres_.as<float>() + o, vc_, HW, c.ple_conv, c.ple_ngram);
+        }
+        use_slot(keep);
+        return;
+    }
     k_ple_conv<<<(HW + 255) / 256, 256, 0, st_>>>(pn_.as<float>(), pg_.as<float>(), pconv_.as<float>() + (size_t) pcp_ * HN * HW,
         Vv(p + "conv1d.weight"), hres_.as<float>(), nt, HW, c.ple_conv, c.ple_ngram);
 }
 
 // after a committed tokens (decode 1, a prefill chunk, commit(a) of a forward_n): the conv history takes the last rows of
 // pn_ (still the forward_n's: nothing between forward_n and commit runs the PLE layer), the host history the tokens
-void Qwen35::ple_commit(const int32_t * toks, int a) {
+void Qwen35::ple_commit(const int32_t * toks, int a, int col) {
     const QwenConfig & c = c_;
     const int HW = c.hcw(), HN = (c.ple_conv - 1) * c.ple_ngram;
     float * h = pconv_.as<float>();
-    k_ple_hist<<<(HW + 255) / 256, 256, 0, st_>>>(h + (size_t) pcp_ * HN * HW, pn_.as<float>(), a, HW, HN, h + (size_t) (pcp_ ^ 1) * HN * HW);
+    const bool home = split_ && !far_;   // the PLE layer's buffers are on the far card
+    go_far();
+    k_ple_hist<<<(HW + 255) / 256, 256, 0, st_>>>(h + (size_t) pcp_ * HN * HW, pn_.as<float>() + (size_t) col * HW, a, HW, HN, h + (size_t) (pcp_ ^ 1) * HN * HW);
+    if (home) go_home();
     pcp_ ^= 1;
     for (int i = 0; i < a; ++i) {
         ptok_.erase(ptok_.begin());
@@ -250,61 +359,125 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
     q4_record_pool_positions(pbase, nt);
     // each block's combine (R += out 2 sigmoid(inject)) runs inside the next mixer's norm (hc_pre bo); PLE needs it first
     const float * pend = nullptr;
+    part(-nt);
     for (int il = 0; il < c.n_layer; ++il) {
+        if (il && mode == 2) pf_yield(true);
         if (il == c.ple_layer) { if (pend) hc_post(nt); pend = nullptr; ple_apply(nt); }
+        if (split_ && il == split_) {   // the combine first (as for PLE), then the hc residual crosses
+            if (pend) hc_post(nt);
+            pend = nullptr;
+            hop(hres_, (size_t) nt * HW * 4);
+            if (mode == 2) pf_yield(true, true);   // layer split + hop_yield: the other slots get their turn here (pf_yield)
+            if (mode == 2 && gemm_) gemm_->begin();
+        }
+        part(POTHER);
         hc_pre(L(il, "hc_attn_"), hres_.as<float>(), nt, true, pend);
         if (attention_input_) attention_input_(attention_input_data_, il, pbase, nt, xn_.as<float>(), st_);
+        dfl_tap(il, nt);
+        part(PMIX);
         if (c.is_recr[il]) {
             if (mode == 0) layer_gdn(il); else if (mode == 1) layer_gdn_n(il, nt); else layer_gdn_pf(il, nt);
         } else {
             if (idx_on_) qsa_index(il, nt, pbase);
             layer_attn(il, pos4, nt, pbase);
         }
+        part(c.is_recr[il] ? PGDN : PATT);
+        ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
         hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), nt, true, t_.as<float>());
+        part(PMIX);
         layer_moe(il, nt);
+        part(PFFN);
+        ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
         pend = t_.as<float>();
     }
     hc_pre("output_hc_", hres_.as<float>(), nt, false, pend);   // the final mixer is the output norm -> xn_ (R combined in place)
     G9_CK(hipMemcpyAsync(hbuf_.p, hres_.p, (size_t) nt * HW * 4, hipMemcpyDeviceToDevice, st_));   // the MTP h (the final residual)
+    part(PMIX, true);
 }
+
+// G9_HC_CV (default 1): hc mixer columns a block in the MTP verify (forward_n) and a multi-pair draft step: the weights
+// are read once for C columns (k_q4_hcdown / k_q4_hcup C > 1, decode_batch's; each column's sums are the C = 1 kernel's)
+static int q4_hc_cv() { static const int v = getenv("G9_HC_CV") ? std::max(1, atoi(getenv("G9_HC_CV"))) : 1; return v; }
+struct HcCols { int & m; int v; HcCols(int & m_, int nv) : m(m_), v(m_) { m = nv; } ~HcCols() { m = v; } };
 
 const float * Qwen35::q4_decode(int token, const float * embd, const int * pos4in) {
     const QwenConfig & c = c_;
+    const int E = c.n_embd;
     if (n_past_ + 1 > o_.n_ctx) throw std::runtime_error("qwen4: context full");
     if (token >= 0) { embed_row(f_, *emb_, token, hrow_.data()); embd = hrow_.data(); }
+    go_far();
     q4_embed(embd, 1);
     int pos4[4] = {n_past_ + pos_off_, n_past_ + pos_off_, n_past_ + pos_off_, n_past_ + pos_off_};
     if (pos4in) for (int i = 0; i < 4; ++i) pos4[i] = pos4in[i];
     const int32_t tk = token;
     if (c.ple_layer >= 0) ple_prep(&tk, 1);
     q4_body(1, pos4, n_past_, 0);
-    q4_output(xn_.as<float>(), logits_.as<float>());
+    mv(q4_lm(f_), xn_.as<float>(), E, logits_.as<float>());
     if (c.ple_layer >= 0) ple_commit(&tk, 1);
+    dfl_feed(0, 1, n_past_);
     ++n_past_;
     kvh_flush();
     return logits_.as<float>();
 }
 
+// Hidden extraction based on @tolylee's Clef-2 prototype (discussion #46).
+void Qwen35::clef_append(int n) {
+    if (n > clef_left_) throw std::runtime_error("Clef hidden row overflow");
+    const size_t cells = (size_t)n * c_.n_embd;
+    G9_CK(hipMemcpyAsync(clef_dst_, xn_.p, cells * sizeof(float), hipMemcpyDeviceToDevice, st_));
+    clef_left_ -= n;
+    clef_dst_ += cells;
+}
+
+void Qwen35::clef_rows(const clef::Record & record, float * device_rows) {
+    const int n = (int)record.ids.size();
+    const int32_t * ids = record.ids.data();
+    if (f_.arch() != "clef2" || split_ || comm_ || n < 1 || n > o_.n_ctx || !device_rows || clef_dst_)
+        throw std::runtime_error("Clef requires one card and one complete record");
+    reset();
+    clef_dst_ = device_rows;
+    clef_left_ = n;
+    try {
+        int offset = 0;
+        for (const auto & im : record.images) {
+            const int64_t count = (int64_t)im.nx * im.ny;
+            if (im.at < offset || im.nx < 1 || im.ny < 1 || count > n - im.at ||
+                im.rows.size() != size_t(count) * c_.n_embd)
+                throw std::runtime_error("invalid Clef vision span");
+            if (offset < im.at) q4_prefill(ids + offset, im.at-offset, false, nullptr);
+            q4_prefill_image(im.rows.data(), im.nx, im.ny, false);
+            offset = im.at + int(count);
+        }
+        if (offset < n) q4_prefill(ids + offset, n-offset, false, nullptr);
+        G9_CK(hipStreamSynchronize(st_));
+        if (clef_left_) throw std::runtime_error("incomplete Clef hidden rows");
+    } catch (...) {
+        clef_dst_ = nullptr;
+        hipStreamSynchronize(st_);
+        throw;
+    }
+    clef_dst_ = nullptr;
+}
+
 void Qwen35::q4_forward_n(const int32_t * toks, int n) {
     const QwenConfig & c = c_;
     const int E = c.n_embd;
-    if (n < 1 || n > verify_capacity()) throw std::runtime_error("qwen4: invalid verification batch size");
-    struct VerifyColumns {
-        int & current;
-        int previous;
-        ~VerifyColumns() { current = previous; }
-    } columns{mv_cols_, mv_cols_};
-    mv_cols_ = std::max(mv_cols_, n);
+    if (n < 1 || n > NMAX) throw std::runtime_error("qwen4: forward_n 1..NMAX tokens");
     if (n_past_ + n > o_.n_ctx) throw std::runtime_error("qwen4: context full");
     for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E);
+    go_far();
     q4_embed(hrow_.data(), n);
     fwd_toks_.assign(toks, toks + n);
     if (c.ple_layer >= 0) ple_prep(toks, n);
     const int pp0 = n_past_ + pos_off_;
     int pos4[4] = {pp0, pp0, pp0, pp0};
-    q4_body(n, pos4, n_past_, 1);
+    {
+        HcCols hc(hcc_, q4_hc_cv());
+        q4_body(n, pos4, n_past_, 1);
+    }
     if (prof_lm) G9_CK(hipEventRecord(prof_lm, st_));
-    q4_output(xn_.as<float>(), logits_.as<float>(), n);
+    if (clef_dst_) clef_append(n);
+    else mv(q4_lm(f_), xn_.as<float>(), E, logits_.as<float>(), n);
     last_n_ = n;
 }
 
@@ -324,11 +497,12 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
             const int k = std::min(NMAX, n - s), p0 = n_past_;
             q4_forward_n(toks + s, k);
             if (all_logits) {
-                G9_CK(hipMemcpyAsync(all_logits + (size_t) s * V, logits_.p, (size_t) k * V * 4, hipMemcpyDeviceToHost, st_));
+                if (rs_) for (int i = 0; i < k; ++i) rs_row(false, (int64_t) i * V, all_logits + (size_t) (s + i) * V);
+                else if (!ts_rank_) G9_CK(hipMemcpyAsync(all_logits + (size_t) s * V, logits_.p, (size_t) k * V * 4, hipMemcpyDeviceToHost, st_));
                 G9_CK(hipStreamSynchronize(st_));
             }
             commit(k);
-            if (s + k == n && k > 1) G9_CK(hipMemcpyAsync(logits_.p, logits_n(k - 1), (size_t) V * 4, hipMemcpyDeviceToDevice, st_));
+            if (!clef_dst_ && s + k == n && k > 1) G9_CK(hipMemcpyAsync(logits_.p, logits_n(k - 1), (size_t) V * 4, hipMemcpyDeviceToDevice, st_));
             if (mtp_on_ && mtp_pairs) pairs(h_n(0), k, toks + s, p0);
             s += k;
         }
@@ -337,26 +511,37 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
     }
     int P = 0;
     const int nch = (n + pm_ - 1) / pm_;
+    PleAhead ahead;
+    const bool ask = ple_ahead(toks, n, ahead);
+    struct Need { int & v; ~Need() { v = 0; } } need{pla_need_};
     for (int s = 0, ci = 0; s < n; s += P, ++ci) {
+        pla_need_ = 0;   // pf_yield may run a decode round or read another prompt on this object
+        if (ci) pf_yield(false);
         P = (n - s + nch - ci - 1) / (nch - ci);
+        go_far();
         gemm_->begin();
         for (int i = 0; i < P; ++i) embed_row(f_, *emb_, toks[s + i], hrow_.data() + (size_t) i * E);
         q4_embed(hrow_.data(), P);
+        if (ask) { pla_ = &ahead; pla_need_ = s + P; }
         if (c.ple_layer >= 0) ple_prep(toks + s, P);
         const int pp0 = n_past_ + pos_off_;
         int pos4[4] = {pp0, pp0, pp0, pp0};
         q4_body(P, pos4, n_past_, 2);
+        if (clef_dst_) clef_append(P);
         if (c.ple_layer >= 0) ple_commit(toks + s, P);
         if (all_logits)
             for (int r = 0; r < P; r += NMAX) {
                 const int k = std::min(NMAX, P - r);
-                q4_output(xn_.as<float>() + (size_t) r * E, logits_.as<float>(), k);
-                G9_CK(hipMemcpyAsync(all_logits + (size_t) (s + r) * V, logits_.p, (size_t) k * V * 4, hipMemcpyDeviceToHost, st_));
+                mv(q4_lm(f_), xn_.as<float>() + (size_t) r * E, E, logits_.as<float>(), k);
+                if (rs_) for (int i = 0; i < k; ++i) rs_row(false, (int64_t) i * V, all_logits + (size_t) (s + r + i) * V);
+                else if (!ts_rank_) G9_CK(hipMemcpyAsync(all_logits + (size_t) (s + r) * V, logits_.p, (size_t) k * V * 4, hipMemcpyDeviceToHost, st_));
                 G9_CK(hipStreamSynchronize(st_));
             }
-        if (s + P == n) q4_output(xn_.as<float>() + (size_t) (P - 1) * E, logits_.as<float>());   // before the MTP pass reuses xn_
+        if (!clef_dst_ && s + P == n) mv(q4_lm(f_), xn_.as<float>() + (size_t) (P - 1) * E, E, logits_.as<float>(), 1);   // before the MTP pass reuses xn_
         if (mtp_on_ && mtp_pairs) pairs(hbuf_.as<float>(), P, toks + s, n_past_);
+        if (n - s - P < 2048) dfl_feed(0, P, n_past_);   // a chunk whose rows all leave the drafter's window: skipped
         n_past_ += P;
+        if (chunk_done) chunk_done();
         kvh_flush();
     }
     last_n_ = 0;
@@ -374,34 +559,55 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     const int lim = c.idx_pool > 0 ? c.idx_topk + c.idx_pool - 1 : o_.n_ctx;
     if (pos0 + n > lim && !qsa_dense_ && !qsa_on_) throw std::runtime_error("qwen4: MTP past the dense-exact range (QSA phase 2)");
     if (!embd) { for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E); embd = hrow_.data(); }
-    G9_CK(hipMemcpyAsync(mtpe_.p, embd, (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
+    mtp_upload(embd, n);
     const std::string nx = "blk." + std::to_string(il) + ".nextn.";
+    h = rs_mtp_h(h, (size_t) n * HW);   // rs_mtp.inc: ts_h, or this rank's own copy
     k_mtp_cat<256><<<dim3(c.hc, n), 256, 0, st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), h, Vv(nx + "hnorm.weight"), cat_.as<float>(), E, c.eps);
-    for (int r = 0; r < NC; r += mnb_)   // the output rows (t, s) are the residual's layout
-        mv(nx + "eh_proj.weight", cat_.as<float>() + (size_t) r * 2 * E, 2 * E, hres_.as<float>() + (size_t) r * E, std::min(mnb_, NC - r));
+    // the output rows (t, s) are the residual's layout. A decode's pairs (n <= NMAX: up to 4 NMAX columns) go through matvecs
+    // of mv_cols_ columns: past mv_cols_ a call, mv() takes the prefill's path (the whole matrix to fp16, then a rocBLAS GEMM),
+    // about 0.75 ms more on gfx900 for each head call with 3 or more pairs (rocprof, MTP code: a draft step 1.18 -> 0.98 ms
+    // on average, 151.9 -> 154.3 tok/s). A prefill chunk's pairs keep the GEMM.
+    const int ehc = n <= NMAX ? mv_cols_ : mnb_;
+    for (int r = 0; r < NC; r += ehc)
+        mv(nx + "eh_proj.weight", cat_.as<float>() + (size_t) r * 2 * E, 2 * E, hres_.as<float>() + (size_t) r * E, std::min(ehc, NC - r));
     int pos4[4] = {pos0 + pos_off_, pos0 + pos_off_, pos0 + pos_off_, pos0 + pos_off_};
+    HcCols hcv(hcc_, q4_hc_cv());
     hc_pre(L(il, "hc_attn_"), hres_.as<float>(), n, true);
     q4_record_pool_positions(pos0, n);
     if (idx_on_) qsa_index(il, n, pos0);
     layer_attn(il, pos4, n, pos0);
+    ts_sum(t_.as<float>(), (size_t) n * E);
     hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), n, true, t_.as<float>());
     layer_moe(il, n);
-    hc_post(n);
+    ts_sum(t_.as<float>(), (size_t) n * E);
     float * hl = hres_.as<float>() + (size_t) (n - 1) * HW;
-    G9_CK(hipMemcpyAsync(mtph_.p, hl, (size_t) HW * 4, hipMemcpyDeviceToDevice, st_));
-    if (!want_logits) return nullptr;
+    static const bool last_only = !getenv("G9_DIRECT_COMBO") || atoi(getenv("G9_DIRECT_COMBO"));
+    if (last_only) {
+        k_hc_post_last<<<dim3((E + 255) / 256, c.hc), 256, 0, st_>>>(
+            hl, t_.as<float>() + (size_t) (n - 1) * E, q4_inj() + (size_t) (n - 1) * c.hc, mtph_.as<float>(), E);
+        hl = mtph_.as<float>();
+    } else {
+        hc_post(n);
+        G9_CK(hipMemcpyAsync(mtph_.p, hl, (size_t) HW * 4, hipMemcpyDeviceToDevice, st_));
+    }
+    if (!want_logits || (ts_rank_ && !rs_)) return nullptr;
     hc_pre(nx + "hc_head_", hl, 1, false);   // -> xn_ row 0
     if (prof_lm) G9_CK(hipEventRecord(prof_lm, st_));
     const DevMat & Wo = M(q4_lm(f_));
-    mtp_nlog_ = (int) Wo.L.N;
-    if (mtp_vocab > 0 && Wo.quant() && Wo.L.n_mat == 1) {   // reduced draft vocab: the first rows of the same matrix (mtp()'s)
+    mtp_nlog_ = rs_ ? c.n_vocab : (int) Wo.L.N;
+    if (rs_ && mtp_vocab > 0 && mtp_vocab < c.n_vocab) {
+        mtp_nlog_ = std::min<int>((mtp_vocab + 2 * RS_RUN - 1) / (2 * RS_RUN) * (2 * RS_RUN), c.n_vocab);
+        rs_lm(xn_.as<float>(), mtplog_.as<float>(), 1, mtp_nlog_);
+        return mtplog_.as<float>();
+    }
+    if (!rs_ && mtp_vocab > 0 && Wo.quant() && Wo.L.n_mat == 1) {   // reduced draft vocab: the first rows of the same matrix (mtp()'s)
         DevMat Wr = Wo;
         if (Wr.L.row) Wr.L.N = std::min<int64_t>(mtp_vocab, Wo.L.N);
         else { Wr.L.N = std::min<int64_t>((mtp_vocab + 63) / 64 * 64, Wo.L.N); Wr.L.n_rg = (Wr.L.N + 63) / 64; }
         mvq(Wr, mtplog_.as<float>());   // q8_ holds xn_ row 0 (k_hc_mix)
         mtp_nlog_ = (int) Wr.L.N;
         q4_add_output_lora(xn_.as<float>(), mtplog_.as<float>(), 1, mtp_nlog_);
-    } else q4_output(xn_.as<float>(), mtplog_.as<float>());
+    } else mv(q4_lm(f_), xn_.as<float>(), E, mtplog_.as<float>(), 1);
     return mtplog_.as<float>();
 }
 
@@ -426,10 +632,18 @@ bool Qwen35::q4_moe(int il, int nt) {
     auto q8 = [](const DevMat & W, int64_t K_, int64_t N_) {
         return !W.L.row && W.L.type == GGML_TYPE_Q8_0 && W.L.K == K_ && W.L.N == N_ && W.L.rem == 0 && W.L.nsb_full == K_ / 64 && W.L.n_rg == N_ / 64 && W.L.n_mat == 1;
     };
+    auto q8e = [](const DevMat & W, int64_t K_, int64_t N_) {   // Q8_0 routed experts (v4, a matrix an expert)
+        return !W.L.row && W.L.type == GGML_TYPE_Q8_0 && W.L.K == K_ && W.L.N == N_ && W.L.rem == 0 && W.L.nsb_full == K_ / 64 && W.L.n_rg == N_ / 64;
+    };
+    const bool e8 = tg == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q8_0;   // an all-Q8_0 MTP head file
+    if (e8) { if (!q8e(Wg, E, F) || !q8e(Wu, E, F) || !q8e(Wd, F, E) || Wg.L.mat_bytes != Wu.L.mat_bytes || Wg.L.rg_bytes != Wu.L.rg_bytes) return false; }
+    else {
     if (!(tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K) || !(td == GGML_TYPE_Q5_K || td == GGML_TYPE_Q6_K)) return false;
     if (!kq(Wg, tg, E, F) || !kq(Wu, tg, E, F) || Wg.L.mat_bytes != Wu.L.mat_bytes || Wg.L.rg_bytes != Wu.L.rg_bytes || !kq(Wd, td, F, E)) return false;
+    }
     const ggml_type ts = Sg.L.type;   // the shared expert: Q8_0, or Q5_K (blk.40, the MTP layer)
     if (ts == GGML_TYPE_Q8_0) { if (!q8(Sg, E, F) || !q8(Su, E, F) || !q8(Sd, F, E)) return false; }
+    else if (e8) return false;
     else if (ts != GGML_TYPE_Q5_K || !kq(Sg, ts, E, F) || !kq(Su, ts, E, F) || !kq(Sd, ts, F, E)) return false;
     if (Sg.L.rg_bytes != Su.L.rg_bytes) return false;
     const float * x = xn_.as<float>();
@@ -440,12 +654,32 @@ bool Qwen35::q4_moe(int il, int nt) {
     if (r1 && NE <= 256 && nt <= 64)
     {
         const float * ws = Vv(L(il, "ffn_gate_inp_shexp.weight"));
-        k_q4_router<<<dim3((NE + (ws ? 1 : 0) + 3) / 4, nt), 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K,
-                                                                           c.expert_weights_scale, ws, ids, wts, sg);
+        // decode_batch B > 1: k_q4_router_b reads the router weights once for all columns (G9_ROUTER_B=0: k_q4_router)
+        static const bool rb = !getenv("G9_ROUTER_B") || atoi(getenv("G9_ROUTER_B")) != 0;
+        const int nrb = (NE + (ws ? 1 : 0) + 3) / 4;
+        if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8)
+            k_q4_router_b<<<nrb + nt, 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K, c.expert_weights_scale, ws,
+                                                     ids, wts, sg, nrb, nt);
+        else
+        k_q4_router<<<dim3(nrb, nt), 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K,
+                                                                           c.expert_weights_scale, ws, ids, wts, sg, o_.reader ? 64 : 0);
     }
     else {
         k_router_f32<<<dim3((NE + 3) / 4, nt), 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, E, NE, mlog_.as<float>());
         k_moe_route2<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
+    }
+    {   // G9_MOE_STAT=1 (measurement only, syncs): distinct routed experts a layer step for nt columns, printed at exit
+        static const bool stat = getenv("G9_MOE_STAT") != nullptr;
+        if (stat) {
+            static long long ns[65] = {}, nu[65] = {};
+            static bool reg = false;
+            if (!reg) { reg = true; atexit([] { for (int n = 1; n <= 64; ++n) if (ns[n]) fprintf(stderr, "moe stat: nt %d: %lld layer steps, %.2f distinct experts a layer step (of %d slots)\n", n, ns[n], (double) nu[n] / ns[n], 8 * n); }); }
+            std::vector<int> h((size_t) nt * K);
+            G9_CK(hipMemcpyAsync(h.data(), ids, h.size() * sizeof(int), hipMemcpyDeviceToHost, st_));
+            G9_CK(hipStreamSynchronize(st_));
+            std::sort(h.begin(), h.end());
+            if (nt <= 64) { ns[nt] += 1; nu[nt] += std::unique(h.begin(), h.end()) - h.begin(); }
+        }
     }
     const int nz = nt * K;
     block_q8_1 * hq = (block_q8_1 *) mhq_.p, * shq = (block_q8_1 *) q8b_.p;
@@ -456,9 +690,17 @@ bool Qwen35::q4_moe(int il, int nt) {
 #define Q4_GU(TG_, TS_) k_q4_gu<TG_, TS_><<<dim3(F / 64, nz + nt), 512, 0, st_>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, K,         y8, Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, F, hq, shq)
 #define Q4_DN(TD_, TS_) k_q4_down<TD_, TS_><<<dim3(E / 64, nt), 64 * (K + 1), 0, st_>>>(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg,         K, F, hq, Sd.mat(0), Sd.L.rg_bytes, shq, out)
     const bool s8 = ts == GGML_TYPE_Q8_0;
-    if (tg == GGML_TYPE_Q4_K) { if (s8) Q4_GU(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0); else Q4_GU(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K); }
+    // q4-slotsmax: decode_batch B > 1 reads each expert's gate / up rows once for all its tokens (k_q4_gu_g, qwen4_slots.inc);
+    // G9_GU_G = shared-expert tokens a block (default 2), 0: k_q4_gu
+    static const int gug = getenv("G9_GU_G") ? atoi(getenv("G9_GU_G")) : 2;
+    static const int gmin = getenv("G9_GU_GMIN") ? atoi(getenv("G9_GU_GMIN")) : 8;   // from B = gmin (B = 2 / 4 lose 4 / 1 %)
+    if (gug > 0 && q4_cols() && nt >= std::max(2, gmin) && nt <= 8 && !e8)
+        q4_gu_g(tg, s8, Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, K, y8, Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, F, hq, shq, nt, std::min(gug, 8), st_);
+    else if (e8) Q4_GU(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+    else if (tg == GGML_TYPE_Q4_K) { if (s8) Q4_GU(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0); else Q4_GU(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K); }
     else { if (s8) Q4_GU(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0); else Q4_GU(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K); }
-    if (td == GGML_TYPE_Q5_K) { if (s8) Q4_DN(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0); else Q4_DN(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K); }
+    if (e8) Q4_DN(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+    else if (td == GGML_TYPE_Q5_K) { if (s8) Q4_DN(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0); else Q4_DN(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K); }
     else { if (s8) Q4_DN(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0); else Q4_DN(GGML_TYPE_Q6_K, GGML_TYPE_Q5_K); }
 #undef Q4_GU
 #undef Q4_DN
@@ -474,7 +716,7 @@ const DevMat * Qwen35::q4_qkvz_mat(int il) {
     static const bool on = !getenv("G9_QKVZ") || atoi(getenv("G9_QKVZ")) != 0;
     const QwenConfig & c = c_;
     if (!on || !c.qwen4 || !fuse_) return nullptr;   // the unfused GDN path reads z_
-    const DevMat * Wm = w_.find_mat(L(il, "attn_qkv_gate.weight"));
+    const DevMat * Wm = (split_ && il < split_ ? wf_ : w_).find_mat(L(il, "attn_qkv_gate.weight"));   // layer split: the far card's layers in wf_
     const int64_t C = c.conv_dim();
     if (!Wm || !Wm->quant() || Wm->L.row || Wm->L.n_mat != 1 || Wm->L.K != c.n_embd || Wm->L.N != C + c.ssm_inner || C % 64 ||
         qkv_.n < (size_t) Wm->L.N * 4 || mv_splits(*Wm) != 1) return nullptr;
@@ -485,14 +727,14 @@ const DevMat * Qwen35::q4_qkvz_mat(int il) {
         const DevMat & Wq = M(L(il, "attn_qkv.weight")), & Wz = M(L(il, "attn_gate.weight"));
         auto rule = [](const V4Layout & V) {
             static const int64_t target = getenv("G9_WAVES") ? atoi(getenv("G9_WAVES")) : 960;
-            int64_t S = std::min<int64_t>(8, std::max<int64_t>(1, (target + V.n_rg - 1) / V.n_rg));
-            const int tv = tune_get(TUNE_MV_S, V.type, V.N, V.K);
+            int64_t S = std::min<int64_t>(8, std::max<int64_t>(1, (target + V.rgf() - 1) / V.rgf()));
+            const int tv = tune_get(TUNE_MV_S, V.type, V.Nf(), V.K);
             if (tv > 0) S = std::min(tv, 8);
             return (int) std::min<int64_t>(S, std::max<int64_t>(1, V.nsb()));
         };
         const int sq = rule(Wq.L), sz = rule(Wz.L);
-        s_ok = sq == sz && mv_splits(Wq) == 1 && mv_splits(Wz) == 1 && tune_get(TUNE_MV_S, Wm->L.type, Wm->L.N, Wm->L.K) <= 0 &&
-               tune_set("mv_s", std::string(ggml_type_name(Wm->L.type)) + "/" + std::to_string(Wm->L.N) + "x" + std::to_string(Wm->L.K), sq) ? 1 : 0;
+        s_ok = sq == sz && mv_splits(Wq) == 1 && mv_splits(Wz) == 1 && tune_get(TUNE_MV_S, Wm->L.type, Wm->L.Nf(), Wm->L.K) <= 0 &&
+               tune_set("mv_s", std::string(ggml_type_name(Wm->L.type)) + "/" + std::to_string(Wm->L.Nf()) + "x" + std::to_string(Wm->L.K), sq) ? 1 : 0;
         if (rule(Wm->L) != sq) s_ok = 0;
     }
     return s_ok ? Wm : nullptr;

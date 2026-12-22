@@ -10,16 +10,22 @@
 #include "ckpt.h"
 #include <vector>
 #include "config.h"
+#include "dgraph.h"
 #include "gguf_file.h"
 #include "model.h"
 
 namespace g9 {
+
+bool inkling_is_mat(const TensorInfo & t);   // the tensors Inkling uploads as matrices (Weights::load is_mat)
 
 struct InkOptions {
     int n_ctx = 4096;
     int n_ubatch = 1024;   // the most tokens forward() takes at once (G9_INK_UB in the tools)
     bool all_logits = false;   // forward(all) of more than one token (g9-kld): a logits row a chunk token; otherwise one row
     bool kv_q8 = false;   // q8_0 KV cache (also G9_INK_KV=q8_0); default f16
+    // independent sequences (1 .. 8), each with its own conv states and KV cache of n_ctx rows (use_slot); decode_batch
+    // decodes up to 8 of them in one step
+    int n_slots = 1;
 };
 
 // G9_INK_KV=q8_0: the q8_0 KV cache without --kv (g9-kld, scripts); read by the constructor and fit_ink
@@ -39,9 +45,39 @@ public:
     std::vector<StateRegion> state_regions();              // what a rewind needs (CheckpointStore): conv states, SWA rings
     void set_n_past(int n) { n_past_ = n; }                // after a restore: full-attention rows past n are overwritten
     const float * decode(int token) { return forward(&token, 1, false); }
+    // slots (InkOptions::n_slots): every single-sequence call (forward, decode, reset, set_n_past, state_regions, the
+    // greedy chain) works on the current slot. Switching is O(1): each slot's state has its own buffers (fixed addresses,
+    // so a CheckpointStore a slot). The greedy chain (decode_next) continues the current slot's last forward only.
+    int n_slots() const { return S_; }
+    int slot() const { return slot_; }
+    void use_slot(int s);
+    int n_past_of(int s) const { return s == slot_ ? n_past_ : npast_[s]; }
+    // one decode step of B (1 .. 8) distinct slots, column b token toks[b] at its slot's next position: device logits,
+    // softcapped, [B][n_vocab_padded] (logits_to_host(out, b) reads row b). Each slot's n_past grows by one. B 1: the
+    // single-sequence decode of that slot (bit-identical). B > 1: one graph a B (dgraph.h), positions and slots from
+    // the step struct; the MoE runs the decode kernels a column (per-column arithmetic of decode), the dense matvecs and
+    // norms their multi-token kernels (sums in another order: G9 KL check, g9-inkbatch-test).
+    const float * decode_batch(const int * slots, const int * toks, int B);
+    // the K (1 .. 64) largest logits of each row 0 .. B - 1 of the last decode_batch, one sync: ids / vals [B][K]
+    void topk_rows(int B, int K, int32_t * ids, float * vals);
     // nt <= n_ubatch tokens at n_past ..: device logits, softcapped, of the last token, or (all) of each token
     // ([nt] rows of n_vocab_padded floats)
     const float * forward(const int * toks, int nt, bool all);
+    // a prefill chunk with image rows: rows[t] non-null is token t's raw projected image row (n_embd floats, host),
+    // which enters the stream after token_embd_norm (the reference normalizes token embeddings only); toks[t] is
+    // ignored there. Never the captured one-token graph. Last token's logits, as forward(toks, nt, false).
+    const float * forward_rows(const int * toks, const float * const * rows, int nt);
+    // greedy chain (G9_INK_CHAIN, default on; needs the q8_0 embedding, kept on the device): every forward of one
+    // logits row also takes its argmax on the device (the lowest index among equal maxima, as llama.cpp's greedy
+    // sampler). decode_next() decodes that token without the host: the next decode can be queued before the host has
+    // read the token, so the host's work and the graph launch overlap the GPU. argmax_async(slot) queues the token's
+    // copy to a pinned slot (0 .. 3) after the last forward; argmax_wait(slot) waits for it.
+    bool chain_ok() const { return chain_; }
+    void decode_next();
+    // the K (1 .. 64) largest logits of the last forward's last row, sorted, ties to the lower id (Qwen35's k_topk)
+    void topk_to_host(int K, int32_t * ids, float * vals);
+    void argmax_async(int slot);
+    int argmax_wait(int slot);
     int n_vocab_padded() const { return c_.n_vocab; }
     void logits_to_host(float * out) const;                // the last forward's last token: n_vocab() floats, synchronous
     void logits_to_host(float * out, int t) const;         // token t of the last forward(all): n_vocab() floats
@@ -55,9 +91,16 @@ private:
         DevBuf k, v;          // f16 [n_head_kv][kv_rows][head_dim] (head-major); q8_0: int8 in that order, then f16
                               // scales [n_head_kv][kv_rows][head_dim / 32] (kv_put_q8 in inkling.hip)
         DevBuf conv;          // fp32 [3 taps][k | v | attn out | ffn out channels]
+        size_t kvb = 0;       // bytes of one slot's K (or V); slot s at s kvb (conv: s convn_ floats)
     };
+    int S_ = 1, slot_ = 0;     // slots, the current one
+    std::vector<int> npast_;  // each slot's n_past (npast_[slot_] stale while slot_ is current: n_past_)
+    size_t convn_ = 0;        // floats of one slot's conv state (every visit the same)
+    bool bat_ = false;        // decode_batch running: kernels take their slot and position from step_ (column t)
     void layer(int vi, const float * const * msgs);
+    const float * const * img_rows_ = nullptr;   // forward_rows: this chunk's image rows (null: text only)
     void flush();                                           // launch a pending post conv (pend_)
+    void launch_decode();                                   // the decode graph for n_past_ (its input staged)
     void run(const float * in, int nt, bool all);           // the forward pass on the embedded rows in (device), n_past_ unchanged        // curp_ <- visit vi on curp_ (msgs: 4 messages or null)
     float * pool_new();                                    // fresh [T][n_embd] rows for this chunk (stream / block states)
     void attn_res(const std::vector<const float *> & states, const float * q, int nq, float * out);   // out [nq][T][n]
@@ -99,6 +142,8 @@ private:
     // more than G9_ATT_SMIN keys (default 2048), the last block to finish merges; fewer keys: one block a head, the
     // unsplit path (bit-identical). G9_ATT_SPLIT=1: off (A/B).
     DevBuf apart_, acnt_;
+    DevBuf tkv_, tki_;         // topk_to_host candidates
+    float * tkh_ = nullptr;    // pinned: values at 0, ids at 64
     int att_sp_ = getenv("G9_ATT_SPLIT") ? atoi(getenv("G9_ATT_SPLIT")) : 8;
     int att_smin_ = getenv("G9_ATT_SMIN") ? atoi(getenv("G9_ATT_SMIN")) : 2048;
     bool asplit_ = false;
@@ -134,8 +179,15 @@ private:
     bool convf_ = !getenv("G9_INK_CONVF") || atoi(getenv("G9_INK_CONVF")) != 0;
     // [0]: unsplit attention, [1]: split (decode past G9_ATT_SMIN keys), each captured when first needed
     static constexpr int NGRAPH = 3;   // 0 / 1: k_attn unsplit / split; 2: k_attn_dec
-    hipGraph_t graph_[NGRAPH] = {};
-    hipGraphExec_t gexec_[NGRAPH] = {};
+    // greedy chain: emb_dev_ the q8_0 embedding, step_ slot 0 {token, position} the next decode embeds (written by the last
+    // forward's argmax, or from the host), amp_ the argmax partials and their counter, hst_ pinned token slots
+    bool chain_ = false;
+    DevBuf emb_dev_, amp_;
+    DStepBuf step_;   // the decode step's per-token values (slot 0: {token, position}, written by the host or the argmax)
+    int * hst_ = nullptr;      // [4] tokens read back, [16][2] staged {token, position} from the host (a ring)
+    int hin_ = 0;
+    hipEvent_t ev_[4] = {};
+    DGraphs dg_;   // the decode step graphs: key (1, attention variant (+ 8: the chain's step, which embeds on the device))
 };
 
 } // namespace g9

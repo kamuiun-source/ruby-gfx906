@@ -40,6 +40,9 @@ with the full log and the output of `g9-info` on your model file.
   - Check the card: `rocminfo | grep gfx` (in Docker: `docker run --rm --device=/dev/kfd --device=/dev/dri
     --group-add video --group-add $(getent group render | cut -d: -f3) ruby rocminfo`) should show `gfx906`.
   - Native ROCm without gfx906: use Docker. Its image brings a ROCm 7.14 build that still has gfx906.
+  - Another AMD GPU in the machine (a display Radeon, or a Ryzen APU's graphics): Ruby runs on GPU 0, which may be that
+    one. `rocminfo | grep gfx` lists the GPUs in order; pick the gfx906 card(s) with `-e HIP_VISIBLE_DEVICES=1` (or
+    `1,2` for two). `ruby pull` prints the right value in its command.
 
 ## Out of memory, or "does not fit"
 
@@ -93,6 +96,18 @@ Ruby has no CPU or system RAM offload: the weights, the KV cache and the work bu
 - The desktop uses VRAM too. On a card that also drives a display, expect less context than the table says.
 - On a 16 GB card, set `KV=q8_0` (Docker) or `--kv q8_0` (native).
 
+## Two GPUs
+
+- **"tensor split (G9_TSPLIT) is not supported on Qwen4"**: use the layer split, `-e G9_SPLIT=1,0`. It is the
+  mode for Qwen4 and for two 16 GB cards ([multi-gpu.md](multi-gpu.md)).
+- **"G9_TSPLIT and G9_SPLIT exclude each other"**: set one of them.
+- **Only one card is used**: the container sees every card by default; check that `HIP_VISIBLE_DEVICES` or
+  `ROCR_VISIBLE_DEVICES` is not set to one card, and that `rocm-smi` on the host lists both.
+- **A card with a small (16 GB) BAR**: fine; Ruby copies between the cards through host memory, not peer to peer.
+- **Planning for 16 GB cards on 32 GB ones**: `-e G9_VRAM_LIMIT_GB=16` caps every card at 16 GB.
+- **A single chat is not faster with the layer split**: expected. Each token still passes every layer in turn; the
+  split speeds up long prompts and several chats at once.
+
 ## Unsupported model, architecture or quant type
 
 **`config: unsupported architecture X`** or **`g9-server: unsupported architecture`**
@@ -100,13 +115,15 @@ Ruby has no CPU or system RAM offload: the weights, the KV cache and the work bu
 - Cause: the file is not Qwen3.8-27B (`qwen35`) or Inkling 2 Mini (`inkling2`). Ruby v1.0 runs only these two
   architectures and their fine-tunes.
 - Fix: check with `g9-info MODEL.gguf`; its second line names the architecture. For other models, use llama.cpp.
-  You can ask for a model with a model request issue.
+  You can ask for a model in [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions/new?category=ideas).
 
 **`v4: unsupported type X`**, **`mv_q8: no kernel for X`**, **`dq8: type X`** or **`dq_f16: type X`**
 
 - Cause: the file stores a weight matrix in a quant type Ruby has no kernel for.
 - Fix: run `g9-info MODEL.gguf`. It lists every matrix without a supported layout and ends with
-  `matrices without a v4 layout: N GB`; anything above 0 means the file won't load. Use another quant of the same
+  `matrices without a v4 layout: N GB`; anything above 0 means the file won't load. The next line,
+  `matrices without a decode or prefill kernel: N GB`, counts matrices that would load but have no kernel for prompts
+  (a dense Q2_0 or MXFP4 matrix, say); Ruby stops the load on them with the tensor's name. Use another quant of the same
   model. The files listed in [bench/README.md](../bench/README.md) are the tested ones.
 
 **`config: ...`, `gguf: missing key ...`, `gguf: missing tensor ...` or `weights: missing matrix ...`**
@@ -121,9 +138,10 @@ Ruby has no CPU or system RAM offload: the weights, the KV cache and the work bu
 - Cause: the download is incomplete or the file is damaged.
 - Fix: download it again and compare the size (or the SHA256 on the Hugging Face page).
 
-**`Inkling: no --slots > 1 or --mmproj`**
+**Inkling slot count and projector**
 
-- Inkling 2 Mini runs one slot and text only in v1.0. Remove `--slots` / `SLOTS` and `--mmproj` / `MMPROJ`.
+- Inkling 2 Mini takes up to 8 slots since 2.1 (`--slots N` / `SLOTS=N`; more are capped at 8). For still images, set
+  `--mmproj` / `MMPROJ` to its matching `inkling2v` projector.
 
 ## Model file not found: NAS, symlinks, spaces
 
@@ -196,7 +214,8 @@ MI50 32 GB; [bench/results.csv](../bench/results.csv) records the power cap of e
 
 **MTP is off**
 
-- Native `g9-server` starts with MTP off; add `--mtp 1`. Docker turns it on by default (`MTP=1`).
+- Native `g9-server` starts with MTP off unless an MTP head file is next to the model; add `--mtp auto` (or `--mtp 1`).
+  Docker turns it on by default (`MTP=auto`: the head file's depth, else 1; Qwen4-35B-A3B: 2).
 - Files without an MTP head run without it. The log says `g9-server: no MTP head: --mtp off`. See
   [MTP head files](#mtp-head-files).
 
@@ -223,6 +242,21 @@ MI50 32 GB; [bench/results.csv](../bench/results.csv) records the power cap of e
   lists the processes using the GPU.
 - At start `g9-server` prints `VRAM X of Y GB in use`. If "free" in the `fit:` line is far below the card's size
   before Ruby loads, another program holds VRAM.
+
+**Short pauses at a regular interval**
+
+- If replies stop for up to a second every half a minute or so, Linux may be compacting memory, which makes the driver stop
+  the GPU queues while it moves pages. 2.1.3 fixed the uploads we found that were hit by this, so update first.
+- Still there? A user on two MI50s stopped the pauses (seen with llama.cpp) by turning off the periodic compaction:
+  `sudo sysctl vm.compaction_proactiveness=0`. It lasts until the next reboot, and the default is 20. The counter `evicted_ms` in
+  `/sys/class/kfd/kfd/proc/PID/stats_*/` goes up at each pause if this is the cause
+  ([#38](https://github.com/G0ldd1/ruby-gfx906/pull/38)).
+
+**Unexpected reasoning in a JSON reply**
+
+With Qwen4 35B and a `q8_0` KV cache, a plain request for JSON can include reasoning even with thinking
+disabled. This also occurs on 2.1.3. For the default cache precision, omit `--kv q8_0` and unset `G9_KV`.
+If the caller requires JSON, use [structured output](api.md#structured-output) instead of relying on the prompt alone.
 
 **Long context**
 
