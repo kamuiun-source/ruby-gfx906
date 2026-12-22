@@ -1,0 +1,3 @@
+# check-name  expiry (YYYY-MM-DD)  reason
+# A FAIL listed here (and not expired) is reported as WAIVED and does not fail the gate. Every line needs a reason
+# and an expiry; the release notes list the waived checks.

@@ -2,16 +2,16 @@
 
 [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), file
 `Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (two parts; keep both in the same folder and point Ruby at the first).
-Text, MTP speculative decoding (the MTP head is in the file). Seven unsloth UD quants are tested, from UD-IQ2_M to
+Text, MTP speculative decoding (the MTP head is in the file; for Qwen's newer 2026-12-07 MTP head, put
+[the separate head file](../../docs/mtp-head.md) next to the model). Seven unsloth UD quants are tested, from UD-IQ2_M to
 UD-Q5_K_XL: see [Quants](#quants). Context goes past 2051 tokens with QSA block selection, as in llama.cpp, and up
 to 1M tokens with the KV cache in host RAM: see [Context and memory](#context-and-memory).
 
-Several requests at once (`SLOTS` above 1) isn't supported for this model yet: the server stops at load with
-`n_slots > 1 not drafted` if you set it. It's coming soon; until then leave `SLOTS` unset or at 1.
+Several requests at once: up to 8 (`SLOTS=8`), each slot with its own KV cache in host RAM. With more than one
+slot, MTP is off (one request at a time keeps it). One card or two: see [docs/multi-gpu.md](../../docs/multi-gpu.md).
 
-The first request after the server starts is slower: about 1.2 to 1.4 s extra before the reply begins, because the
-GPU kernels load on first use. Decode speed is not affected, and every later request runs at full speed. The next
-version warms the server up at load, so the first request is as fast as the rest.
+The server warms itself up at load (a second or two), so the first request is as fast as the rest.
+`G9_WARMUP=0` skips it.
 
 The code is in [src/models/qwen4-35b-a3b](../../src/models/qwen4-35b-a3b): `qwen4_dec.inc` holds the fused one-token
 decode step (mixer, router, fused MoE experts), `qwen4.inc` and `qwen4_host.inc` the layers and the MTP draft and
@@ -28,7 +28,7 @@ to a junction of 40 C or less before every run), build 3a2578e, 2026-12-05:
 |---|--:|--:|--:|
 | Decode, 128 tokens | 59.9 tok/s | **127.2 tok/s** | **2.1×** |
 | Decode with MTP depth 1 | 59.9 tok/s | **160.9 tok/s** | **2.7×** |
-| Prefill, 512 tokens | 1150 tok/s | **1718 tok/s** | **1.5×** |
+| Prefill, 512 tokens | 1150 tok/s | **1807 tok/s** | **1.6×** |
 
 - llama.cpp runs with `-ngl 99 -fa 1 -ot per_layer_token_embd=CPU` (the per-layer embeddings on the host, as in Ruby).
 - MTP speed depends on how often the draft is accepted, so on the text.
@@ -43,12 +43,12 @@ not counted in VRAM. Raw logs for each quant: [quants/](quants).
 
 | Quant | Size (both parts) | Decode | Decode with MTP | llama.cpp decode | Prefill (pp512) | llama.cpp prefill | Max context in VRAM, f16 / q8_0 KV |
 |---|--:|--:|--:|--:|--:|--:|--:|
-| UD-IQ2_M | 26.6 GB | 80.7 (1.5×) | 111.2 (2.1×) | 52.8 | 1158 (1.2×) | 978 | 868,352 / 1,630,208 |
-| UD-IQ3_XXS | 28.7 GB | 104.4 (1.9×) | 133.3 (2.5×) | 54.2 | 1696 (1.8×) | 944 | – / 1,436,672 |
+| UD-IQ2_M | 26.6 GB | 80.7 (1.5×) | 111.2 (2.1×) | 52.8 | 1166 (1.2×) | 978 | 868,352 / 1,630,208 |
+| UD-IQ3_XXS | 28.7 GB | 104.4 (1.9×) | 133.3 (2.5×) | 54.2 | 1742 (1.8×) | 944 | – / 1,436,672 |
 | UD-Q3_K_XL | 30.9 GB | 99.9 (1.8×) | 138.1 (2.4×) | 56.9 | 1767 (1.7×) | 1044 | 660,480 / 1,241,088 |
-| UD-IQ4_XS | 32.0 GB | 87.7 (1.5×) | 122.6 (2.1×) | 58.9 | 1626 (1.4×) | 1123 | 612,352 / 1,150,976 |
+| UD-IQ4_XS | 32.0 GB | 87.7 (1.5×) | 122.6 (2.1×) | 58.9 | 1649 (1.5×) | 1123 | 612,352 / 1,150,976 |
 | UD-Q4_K_M | 35.2 GB | 121.3 (2.0×) | 152.5 (2.6×) | 59.8 | 1748 (1.6×) | 1100 | 459,776 / 863,232 |
-| **UD-Q4_K_XL** (v1.1 headline) | 36.2 GB | 127.2 (2.1×) | 160.9 (2.7×) | 59.9 | 1718 (1.5×) | 1150 | 405,504 / – |
+| **UD-Q4_K_XL** (v1.1 headline) | 36.2 GB | 127.2 (2.1×) | 160.9 (2.7×) | 59.9 | 1807 (1.6×) | 1150 | 405,504 / – |
 | UD-Q5_K_XL | 43.2 GB | 109.9 (1.8×) | 132.7 (2.2×) | 59.8 | 1606 (1.4×) | 1126 | 265,216 / 497,664 |
 
 - All tokens per second. MTP is depth 1.
@@ -116,7 +116,9 @@ itself uses: the per-layer embeddings (11.5 GB, in system RAM in both modes) plu
 - Without MTP. MTP adds about 0.7 to 1.3 GB of VRAM, and about 10 % more host RAM for the KV cache.
 - Leave room for the OS and anything else running: for 1M, a machine with 48 GB or more.
 - Prefill gets slower with length: a 1M-token prompt takes 29.6 minutes (590 tok/s); 256K takes under 5.
-- `--kv-host` is in `g9-gen` (`scripts/run.sh build/bin/g9-gen MODEL.gguf -f prompt.txt --ctx 1048576 --kv-host`).
+- Server (Docker): `-e CTX=524288 -e G9_KV_HOST=1`; tested to 796K tokens, and a chat's follow-up turn reuses
+  the conversation (1 s to start at 482K tokens). `g9-gen`: `--ctx 1048576 --kv-host`. Details:
+  [docs/qwen4-long-context.md](../../docs/qwen4-long-context.md#use).
 
 ## Reproduce
 

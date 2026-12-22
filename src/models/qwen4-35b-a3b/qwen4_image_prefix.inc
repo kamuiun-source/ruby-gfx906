@@ -1,7 +1,7 @@
 // A normal checkpoint assumes the attention prefix is still in the slot.
 // An intervening request can overwrite every row, including QSA index keys.
 std::vector<StateRegion> Qwen35::image_prefix_regions(int n) {
-    if (!c_.qwen4 || kvh_ || mtp_on_ || park_.size() != 1 || n <= 0 || n >= o_.n_ctx) return {};
+    if (!c_.qwen4 || split_ || comm_ || kvh_ || mtp_on_ || park_.size() != 1 || n <= 0 || n >= o_.n_ctx) return {};
     auto regions = state_regions();
     const size_t bytes = size_t(n) * c_.n_head_kv * kv_rb_;
     for (int il = 0; il < c_.n_layer; ++il) {

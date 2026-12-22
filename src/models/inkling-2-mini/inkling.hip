@@ -5,6 +5,7 @@
 // expert and runs each expert's matrices once for all its tokens. The stream and block states are pool rows.
 #include "inkling.h"
 #include "device.h"
+#include "upload.h"
 #include "mv.h"
 #include <hip/hip_fp16.h>
 #include <algorithm>
@@ -115,8 +116,11 @@ __device__ __forceinline__ float conv1(const float * __restrict__ x, const float
 // (mw[z] * sc[ids[z]]) * dn[z][i]) by the same thread, then the conv reads it.
 struct ConvP { const float * x; const float * w; float * st; const float * res; float scale;
                const float * dn; const int * ids; const float * mw; const float * sc; int K; };
-__global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nq, int n, float * __restrict__ part, ConvP cv) {
-    __shared__ float sh[5][4];
+template<int Q = 0>
+__global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nquery, int n, float * __restrict__ part, ConvP cv) {
+    const int nq = Q ? Q : nquery;
+    constexpr int parts = Q ? Q + 1 : 5;
+    __shared__ float sh[parts][4];
     const int s = blockIdx.x, ch = blockIdx.y, CH = gridDim.y, t = blockIdx.z, i = ch * 256 + threadIdx.x;
     float a[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     if (i < n) {
@@ -139,7 +143,7 @@ __global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nq, int n,
     }
     const int w = threadIdx.x >> 6, l = threadIdx.x & 63;
 #pragma unroll
-    for (int j = 0; j < 5; ++j) { a[j] = wave_sum(a[j]); if (l == 0) sh[j][w] = a[j]; }
+    for (int j = 0; j < parts; ++j) { a[j] = wave_sum(a[j]); if (l == 0) sh[j][w] = a[j]; }
     __syncthreads();
     if (threadIdx.x <= nq) {
         const int j = threadIdx.x;
@@ -151,14 +155,19 @@ __global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nq, int n,
 // softmax over the states (S <= 16), then the weighted sums; out [nq][T][n]
 // (the chunk partials go through LDS, loaded by all threads at once, and each thread's state values are loaded before
 // the barrier; the same sums in the same order)
-__global__ void k_ares_out(Ptrs st, int S, int CH, const float * __restrict__ part, int nq, int n, float eps, float * __restrict__ out) {
-    __shared__ float wt[4][MAXS], lg[4][MAXS], scs[MAXS], pv[MAXS * 16 * 5];
+// A 2304-wide decode uses nine chunks. Specialize the small reductions
+// without changing the order of the softmax or weighted sum.
+template<int Fixed = 0>
+__global__ void k_ares_out(Ptrs st, int states, int chunks, const float * __restrict__ part, int nq, int n, float eps, float * __restrict__ out) {
+    const int S = Fixed ? Fixed : states, CH = Fixed ? 9 : chunks;
+    constexpr int limit = Fixed ? Fixed : MAXS;
+    __shared__ float wt[4][limit], lg[4][limit], scs[limit], pv[Fixed ? Fixed * 9 * 5 : MAXS * 16 * 5];
     const int t = threadIdx.x, tok = blockIdx.y, T = gridDim.y, i = blockIdx.x * 256 + t;
     part += (int64_t) tok * S * CH * 5;
     for (int k = t; k < S * CH * 5; k += 256) pv[k] = part[k];
-    float v[MAXS];
+    float v[limit];
 #pragma unroll
-    for (int s = 0; s < MAXS; ++s) v[s] = s < S && i < n ? st.p[s][(int64_t) tok * n + i] : 0.0f;
+    for (int s = 0; s < limit; ++s) v[s] = s < S && i < n ? st.p[s][(int64_t) tok * n + i] : 0.0f;
     __syncthreads();
     if (t < S) {
         float a[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -184,7 +193,7 @@ __global__ void k_ares_out(Ptrs st, int S, int CH, const float * __restrict__ pa
     for (int j = 0; j < nq; ++j) {
         float a = 0.0f;
 #pragma unroll
-        for (int s = 0; s < MAXS; ++s) if (s < S) a += wt[j][s] * v[s];
+        for (int s = 0; s < limit; ++s) if (s < S) a += wt[j][s] * v[s];
         out[(int64_t) j * T * n + o] = a;
     }
 }
@@ -385,6 +394,35 @@ __global__ void k_mv_f32(const float * __restrict__ W, const float * __restrict_
 }
 
 // the same, a block a row (long rows: the router, the control down projections)
+// One weight row for all active router columns. Keep strided_dot's nine products
+// and the four wave sums in their single-column order.
+template<int B>
+__global__ void k_router_cols(const float * __restrict__ W, const float * __restrict__ x, float * __restrict__ y, int N) {
+    __shared__ float sh[B][4];
+    constexpr int E = 2304;
+    const int t = threadIdx.x;
+    const float * w = W + blockIdx.x * E;
+    float a[B] = {};
+#pragma unroll
+    for (int j = 0; j < 9; ++j) {
+        const int k = j * 256 + t;
+#pragma unroll
+        for (int b = 0; b < B; ++b) a[b] += w[k] * x[b * E + k];
+    }
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+        const float v = wave_sum(a[b]);
+        if ((t & 63) == 0) sh[b][t >> 6] = v;
+    }
+    __syncthreads();
+    if (t < B) {
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) s += sh[t][j];
+        y[t * N + blockIdx.x] = s;
+    }
+}
+
 __global__ void k_mv_f32_blk(const float * __restrict__ W, const float * __restrict__ x, float * __restrict__ y, int K, int N) {
     __shared__ float sh[4];
     x += (int64_t) blockIdx.y * K; y += (int64_t) blockIdx.y * N;
@@ -505,11 +543,15 @@ __device__ __forceinline__ float conv1(const float * __restrict__ x, const float
 
 // out = res + scale (x + conv + dyn) (res optional: the residual add fused); x / out / res [T][C], the T tokens in
 // order (each step is the one-token conv); dyn [T][heads][4]
+// bs (decode_batch): column t = blockIdx.y alone, on its slot's state (st + kv cst)
 __global__ void k_conv(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ st, int C,
-                       const float * __restrict__ dyn, int heads, float scale, float * __restrict__ out, const float * __restrict__ res, int T) {
+                       const float * __restrict__ dyn, int heads, float scale, float * __restrict__ out, const float * __restrict__ res, int T,
+                       const DStepSlot * __restrict__ bs = nullptr, int64_t cst = 0) {
     const int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= C) return;
-    for (int t = 0; t < T; ++t) {
+    int t0 = 0;
+    if (bs) { t0 = blockIdx.y; T = t0 + 1; st += bs[t0].kv * cst; }
+    for (int t = t0; t < T; ++t) {
         const int64_t o = (int64_t) t * C;
         const float y = conv1(x + o, w, st, C, c, dyn ? dyn + (int64_t) t * heads * 4 + (c / (C / heads)) * 4 : nullptr, scale);
         out[o + c] = res ? res[o + c] + y : y;
@@ -578,13 +620,19 @@ template <bool Q8>
 __global__ void __launch_bounds__(128) k_kv(const float * __restrict__ kp, const float * __restrict__ vp, const float * __restrict__ wk,
         const float * __restrict__ wv, float * __restrict__ sk, float * __restrict__ sv, int HK, const float * __restrict__ dk,
         const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring, int R, int T,
-        const int * __restrict__ dpos) {
+        const int * __restrict__ dpos, const DStepSlot * __restrict__ bs = nullptr, int64_t cst = 0, int64_t kvs = 0) {
     __shared__ float sh[2];
     if (dpos) pos0 = *dpos;
+    int t0 = 0;
+    if (bs) {   // decode_batch: column blockIdx.y alone, its slot's conv state and cache, its position
+        t0 = blockIdx.y; T = t0 + 1;
+        const int sl = bs[t0].kv;
+        sk += sl * cst; sv += sl * cst; kc += sl * kvs; vc += sl * kvs; pos0 = bs[t0].pos - t0;
+    }
     const bool isv = blockIdx.x >= HK;
     const int hk = isv ? blockIdx.x - HK : blockIdx.x, C = HK * 128, c = hk * 128 + threadIdx.x;
     const float * dyn = isv ? dv : dk;
-    for (int t = 0; t < T; ++t) {
+    for (int t = t0; t < T; ++t) {
         const float y = conv1((isv ? vp : kp) + (int64_t) t * C, isv ? wv : wk, isv ? sv : sk, C, c,
                               dyn ? dyn + (int64_t) t * HK * 4 + hk * 4 : nullptr, scale);
         const float ss = sum128(y * y, sh);
@@ -620,10 +668,11 @@ __global__ void __launch_bounds__(128) k_kv_n(const float * __restrict__ kp, con
 // sum_r bias[d][r] r_r, d < min(ext, pos + 1). tau = taus[pos] (taus null: 1).
 __global__ void __launch_bounds__(128) k_qr(float * __restrict__ q, const float * __restrict__ qs, float thr, const float * __restrict__ rr,
         const float * __restrict__ rs, int nr, float rthr, const float * __restrict__ taus, const float * __restrict__ bias, int ext, int pos0,
-        float * __restrict__ tbl, int H, const int * __restrict__ dpos, float * __restrict__ rvo = nullptr) {
+        float * __restrict__ tbl, int H, const int * __restrict__ dpos, float * __restrict__ rvo = nullptr,
+        const DStepSlot * __restrict__ bs = nullptr) {
     __shared__ float sh[2], rv[64];
     if (dpos) pos0 = *dpos;
-    const int t = threadIdx.x, tok = blockIdx.y, pos = pos0 + tok;
+    const int t = threadIdx.x, tok = blockIdx.y, pos = bs ? bs[tok].pos : pos0 + tok;
     const float tau = taus ? taus[pos] : 1.0f;
     if (blockIdx.x < H) {
         const int64_t i = (int64_t) tok * H * 128 + blockIdx.x * 128 + t;
@@ -687,15 +736,21 @@ __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, con
         const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring, int R, int T,
         const int * __restrict__ dpos, float * __restrict__ q, const float * __restrict__ qs, const float * __restrict__ rr,
         const float * __restrict__ rs, int nr, float rthr, const float * __restrict__ taus, const float * __restrict__ bias, int ext,
-        float * __restrict__ tbl, int H) {
+        float * __restrict__ tbl, int H, const DStepSlot * __restrict__ bs = nullptr, int64_t cst = 0, int64_t kvs = 0) {
     if (dpos) pos0 = *dpos;
     if ((int) blockIdx.x < 2 * HK) {
         const int bx = blockIdx.x;
         __shared__ float sh[2];
+        int t0 = 0;
+        if (bs) {   // decode_batch: column blockIdx.y alone (k_kv's)
+            t0 = blockIdx.y; T = t0 + 1;
+            const int sl = bs[t0].kv;
+            sk += sl * cst; sv += sl * cst; kc += sl * kvs; vc += sl * kvs; pos0 = bs[t0].pos - t0;
+        }
         const bool isv = bx >= HK;
         const int hk = isv ? bx - HK : bx, C = HK * 128, c = hk * 128 + threadIdx.x;
         const float * dyn = isv ? dv : dk;
-        for (int t = 0; t < T; ++t) {
+        for (int t = t0; t < T; ++t) {
             const float y = conv1((isv ? vp : kp) + (int64_t) t * C, isv ? wv : wk, isv ? sv : sk, C, c,
                                   dyn ? dyn + (int64_t) t * HK * 4 + hk * 4 : nullptr, scale);
             const float ss = sum128(y * y, sh);
@@ -709,7 +764,7 @@ __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, con
     } else {
         const int bx = blockIdx.x - 2 * HK;
         __shared__ float sh[2], rv[64];
-        const int t = threadIdx.x, tok = blockIdx.y, pos = pos0 + tok;
+        const int t = threadIdx.x, tok = blockIdx.y, pos = bs ? bs[tok].pos : pos0 + tok;
         const float tau = taus ? taus[pos] : 1.0f;
         if (bx < H) {
             const int64_t i = (int64_t) tok * H * 128 + bx * 128 + t;
@@ -748,12 +803,18 @@ template <bool SP, int KQ>
 __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
         int HK, int gqa, int pos0, int nswa, int ring, int R, const float * __restrict__ tbl, int ext, const float * __restrict__ sink,
         float scale, const float * __restrict__ gate, float * __restrict__ o, const int * __restrict__ dpos, Q8B * __restrict__ oq,
-        int smin, float * __restrict__ pbuf, unsigned * __restrict__ cnt) {
+        int smin, float * __restrict__ pbuf, unsigned * __restrict__ cnt, const DStepSlot * __restrict__ bs, int64_t kvs, int dlo, int slo) {
     constexpr int D = 128, DL = 32;
     __shared__ float sm[4], sl[4], sa[4][D];
     __shared__ int slast;
     if (dpos) pos0 = *dpos;
     const int h = blockIdx.x, H = gridDim.x, tok = blockIdx.y, hk = h / gqa, w = threadIdx.x >> 6, l = threadIdx.x & 63, g = l >> 2, part = l & 3;
+    if (bs) {   // decode_batch: the column's slot; the kernel decode would run at its position (else return)
+        const int p1 = bs[tok].pos + 1;
+        if (p1 > dlo || (SP ? p1 <= slo : p1 > slo)) return;
+        kc += bs[tok].kv * kvs; vc += bs[tok].kv * kvs; pos0 = bs[tok].pos - tok;
+        pbuf += (int64_t) tok * H * gridDim.z * (D + 2); cnt += tok * H;
+    }
     const int pos = pos0 + tok, kp0 = nswa ? max(0, pos - nswa + 1) : 0;
     q += (int64_t) tok * H * D; gate += (int64_t) tok * H * D; o += (int64_t) tok * H * D;
     tbl += (int64_t) tok * H * ext; sink += (int64_t) tok * H;
@@ -1064,7 +1125,8 @@ template <int CK>
 __global__ void __launch_bounds__(256) k_attn_dec(const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
         int pos, int nswa, int ring, int R, const float * __restrict__ tbl, int ext, float scale, const float * __restrict__ sink,
         const float * __restrict__ gate, float * __restrict__ o, Q8B * __restrict__ oq, float * __restrict__ pb,
-        unsigned * __restrict__ cnt, const int * __restrict__ dpos) {
+        unsigned * __restrict__ cnt, const int * __restrict__ dpos, const DStepSlot * __restrict__ bs = nullptr, int64_t kvs = 0,
+        int dlo = 0) {
     constexpr int G = 3, D = 128, NI = CK / 16;
     __shared__ float sc[G][CK];
     __shared__ float rm[G], rz[G], rc[G];
@@ -1072,6 +1134,14 @@ __global__ void __launch_bounds__(256) k_attn_dec(const float * __restrict__ q, 
     __shared__ float sw[G][64];
     __shared__ int slast;
     if (dpos) pos = *dpos;
+    if (bs) {   // decode_batch: column blockIdx.z, only if decode would run this kernel at its position
+        const int tk = blockIdx.z, HH = gridDim.x * G;
+        pos = bs[tk].pos;
+        if (pos + 1 <= dlo) return;
+        kc += bs[tk].kv * kvs; vc += bs[tk].kv * kvs;
+        q += (int64_t) tk * HH * D; gate += (int64_t) tk * HH * D; o += (int64_t) tk * HH * D; tbl += (int64_t) tk * HH * ext;
+        sink += (int64_t) tk * HH; pb += (int64_t) tk * HH * gridDim.y * (D + 2); cnt += tk * gridDim.x;
+    }
     const int hk = blockIdx.x, sp = blockIdx.y, tid = threadIdx.x, w = tid >> 6, l = tid & 63;
     const int kp0 = nswa ? max(0, pos - nswa + 1) : 0, nk = pos - kp0 + 1;
     const int NS = min((int) gridDim.y, dec_ns(nk)), ch = (nk + NS - 1) / NS;
@@ -1247,6 +1317,36 @@ static decltype(&k_attn<SP, 0>) attn_kernel(int kq) { return kq == 2 ? k_attn<SP
 
 // router, token blockIdx.x: s = sigmoid(l); the K largest s + b (ties: lower id), in that order; weights
 // s / (sum + 1e-20) * scale. A block of 256 (n <= 256): each expert counts the keys ranked above it.
+// Rank an expert against eight disjoint sets of 16 keys. Each lane counts
+// greater keys and equal keys with a smaller expert id.
+__global__ void __launch_bounds__(1024) k_rank128(const float * __restrict__ lg, const float * __restrict__ b, float scale,
+                                                int * __restrict__ ids, float * __restrict__ wts) {
+    __shared__ float keys[128], pw[8];
+    __shared__ int pi[8];
+    const int t = threadIdx.x, e = t / 8, seg = t % 8;
+    const float sv = 1.0f / (1.0f + expf(-lg[blockIdx.x * 128 + e]));
+    const float key = sv + (b ? b[e] : 0.0f);
+    if (seg == 0) keys[e] = key;
+    __syncthreads();
+    int rank = 0;
+#pragma unroll
+    for (int j = seg; j < 128; j += 8) {
+        const float v = keys[j];
+        rank += v > key || (v == key && j < e);
+    }
+#pragma unroll
+    for (int i = 1; i < 8; i *= 2) rank += __shfl_xor(rank, i, 8);
+    if (seg == 0 && rank < 8) { pi[rank] = e; pw[rank] = sv; }
+    __syncthreads();
+    if (t < 8) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) sum += pw[k];
+        ids[blockIdx.x * 8 + t] = pi[t];
+        wts[blockIdx.x * 8 + t] = pw[t] / (sum + 1e-20f) * scale;
+    }
+}
+
 __global__ void __launch_bounds__(256) k_route(const float * __restrict__ lg, const float * __restrict__ b, int n, int K, float scale,
                                                int * __restrict__ ids, float * __restrict__ wts) {
     __shared__ __attribute__((aligned(16))) float ks[256];
@@ -1367,25 +1467,149 @@ __global__ void k_softcap(float * __restrict__ x, int64_t n, float cap) {
 
 inline unsigned nb(int64_t n) { return (unsigned) ((n + 255) / 256); }
 
+// top-K, two passes (Qwen35's k_topk): blocks of 1024 threads x P values in registers, K rounds of a block argmax
+// (ties: the lower id), the winner knocked out each round
+template <int P>
+__global__ void __launch_bounds__(1024) k_topk(const float * __restrict__ x, const int * __restrict__ xi, int n, int K,
+                                               float * __restrict__ ov, int * __restrict__ oi, int xs = 0, int os = 0) {
+    x += blockIdx.y * xs;
+    if (xi) xi += blockIdx.y * xs;
+    ov += blockIdx.y * os; oi += blockIdx.y * os;
+    __shared__ float rv[16]; __shared__ int ri[16]; __shared__ int win;
+    const int t = threadIdx.x, base = blockIdx.x * 1024 * P;
+    float v[P]; int id[P];
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+        const int i = base + p * 1024 + t;
+        v[p] = i < n ? x[i] : -INFINITY; id[p] = i < n ? (xi ? xi[i] : i) : 0x7fffffff;
+    }
+    for (int k = 0; k < K; ++k) {
+        float bv = v[0]; int bi = id[0];
+#pragma unroll
+        for (int p = 1; p < P; ++p) if (v[p] > bv || (v[p] == bv && id[p] < bi)) { bv = v[p]; bi = id[p]; }
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) {
+            const float a = __shfl_xor(bv, o, 64); const int ai = __shfl_xor(bi, o, 64);
+            if (a > bv || (a == bv && ai < bi)) { bv = a; bi = ai; }
+        }
+        if ((t & 63) == 0) { rv[t >> 6] = bv; ri[t >> 6] = bi; }
+        __syncthreads();
+        if (t < 64) {
+            bv = t < 16 ? rv[t] : -INFINITY; bi = t < 16 ? ri[t] : 0x7fffffff;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) {
+                const float a = __shfl_xor(bv, o, 64); const int ai = __shfl_xor(bi, o, 64);
+                if (a > bv || (a == bv && ai < bi)) { bv = a; bi = ai; }
+            }
+            if (t == 0) { ov[blockIdx.x * K + k] = bv; oi[blockIdx.x * K + k] = bi; win = bi; }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int p = 0; p < P; ++p) if (id[p] == win) v[p] = -INFINITY;
+        __syncthreads();
+    }
+}
+
+// Merge up to 64 lists produced in pass one. Equal logits still use the smaller token id.
+__global__ void k_merge64(const float * __restrict__ cv, const int * __restrict__ ci, int nb, int K,
+                          float * __restrict__ fv, int * __restrict__ fi) {
+    __shared__ float vs[4096];
+    __shared__ int is[4096];
+    const int t = threadIdx.x, offset = blockIdx.x * nb * K;
+    for (int p = t; p < nb * K; p += 256) { vs[p] = cv[offset + p]; is[p] = ci[offset + p]; }
+    __syncthreads();
+    if (t >= 64) return;
+    int pos = t * K;
+    for (int k = 0; k < K; ++k) {
+        const int id = t < nb ? is[pos] : 0x7fffffff;
+        int bi = id;
+        float bv = t < nb ? vs[pos] : -INFINITY;
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) {
+            const float a = __shfl_xor(bv, o, 64);
+            const int ai = __shfl_xor(bi, o, 64);
+            if (a > bv || (a == bv && ai < bi)) { bv = a; bi = ai; }
+        }
+        if (t == 0) { fv[blockIdx.x * K + k] = bv; fi[blockIdx.x * K + k] = bi; }
+        pos += id == bi;
+    }
+}
+
+// greedy chain: the larger (value, index), the lower index among equal values (llama.cpp's greedy: first maximum)
+__device__ __forceinline__ void am_take(float & v, int & id, float v2, int id2) {
+    if (v2 > v || (v2 == v && id2 < id)) { v = v2; id = id2; }
+}
+// a 256-thread block's (value, index) maximum, to thread 0
+__device__ __forceinline__ void am_block(float & v, int & id, float * sv, int * si) {
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) am_take(v, id, __shfl_xor(v, o, 64), __shfl_xor(id, o, 64));
+    const int w = threadIdx.x >> 6, l = threadIdx.x & 63;
+    __syncthreads();
+    if (l == 0) { sv[w] = v; si[w] = id; }
+    __syncthreads();
+    if (threadIdx.x == 0) for (int k = 1; k < 4; ++k) am_take(v, id, sv[k], si[k]);
+}
+// k_softcap of one logits row, and its argmax over the first nv values: the last block to finish writes dst[0] = the
+// token, dst[1] = the position after this forward (*dpos + 1 inside the decode graph, else pos_lit)
+__global__ void __launch_bounds__(256) k_softcap_am(float * __restrict__ x, int n, int nv, float cap, float * __restrict__ pv,
+                                                    int * __restrict__ pi, unsigned * __restrict__ cnt, int * dst,
+                                                    const int * dpos, int pos_lit) {
+    __shared__ float sv[4];
+    __shared__ int si[4];
+    __shared__ bool slast;
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    float v = -INFINITY;
+    int id = 0x7fffffff;
+    if (i < n) { const float y = tanhf(x[i] / cap) * cap; x[i] = y; if (i < nv) { v = y; id = i; } }
+    am_block(v, id, sv, si);
+    if (threadIdx.x == 0) { pv[blockIdx.x] = v; pi[blockIdx.x] = id; }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) slast = atomicAdd(cnt, 1u) == gridDim.x - 1;
+    __syncthreads();
+    if (!slast) return;
+    __threadfence();
+    v = -INFINITY; id = 0x7fffffff;
+    for (int b = threadIdx.x; b < (int) gridDim.x; b += 256) am_take(v, id, pv[b], pi[b]);
+    am_block(v, id, sv, si);
+    if (threadIdx.x == 0) { const int np = dpos ? *dpos + 1 : pos_lit; dst[0] = id; dst[1] = np; dst[2] = np + 1; *cnt = 0u; }
+}
+// the decode graph's input from the device: out[0 .. E) = the q8_0 embedding row of st[0] (d * q, ggml's to_float),
+// out[E] = st[1] (the position, int bits)
+__global__ void k_embed_q8(const uint8_t * __restrict__ emb, int64_t rb, const int * __restrict__ st, float * __restrict__ out, int E) {
+    const uint8_t * row = emb + (int64_t) st[0] * rb;
+    for (int i = threadIdx.x; i < E; i += blockDim.x) {
+        const uint8_t * b = row + (int64_t) (i / 32) * 34;
+        out[i] = (float) (int8_t) b[2 + i % 32] * __half2float(*(const __half *) b);
+    }
+    if (threadIdx.x == 0) ((int *) out)[E] = st[1];
+}
+
 } // namespace
+
+// decode steps as graphs (dgraph.h): G9_GRAPH (all engines) and G9_INK_GRAPH (this one), default on; G9_INK_CHECK off
+static bool ink_graphs() {
+    static const bool on = DGraphs::enabled() && (!getenv("G9_INK_GRAPH") || atoi(getenv("G9_INK_GRAPH")) != 0) && !getenv("G9_INK_CHECK");
+    return on;
+}
+
+bool inkling_is_mat(const TensorInfo & t) {
+    const std::string & n = t.name;
+    if (n == "output.weight") return true;
+    for (const char * s : {".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight", ".attn_gate.weight",
+                           // attn_rel / attn_sink_proj / attn_{k,v}_conv_proj (BF16, 24-384 rows): fp32 arrays,
+                           // the block-per-row kernel (the v4 kernel had too few row groups for them)
+                           "_exps.weight"})
+        if (n.find(s) != std::string::npos) return true;
+    return false;
+}
 
 Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions & o) : f_(f), c_(c), o_(o) {
     if (c.head_dim != 128) throw std::runtime_error("inkling: head_dim 128 only");
     if (c.l_cache != 4) throw std::runtime_error("inkling: short conv of 4 taps only");
     T_ = std::max(1, std::min(o.n_ubatch, o.n_ctx));
     G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
-    auto has = [](const std::string & n, const char * s) { return n.find(s) != std::string::npos; };
-    w_.load(f,
-        [&](const TensorInfo & t) {
-            const std::string & n = t.name;
-            if (n == "output.weight") return true;
-            for (const char * s : {".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight", ".attn_gate.weight",
-                                   // attn_rel / attn_sink_proj / attn_{k,v}_conv_proj (BF16, 24-384 rows): fp32 arrays,
-                                   // the block-per-row kernel (the v4 kernel had too few row groups for them)
-                                   "_exps.weight"})
-                if (has(n, s)) return true;
-            return false;
-        },
+    w_.load(f, inkling_is_mat,
         [&](const TensorInfo & t) { return t.name == "token_embd.weight"; });
     emb_ = &f.at("token_embd.weight");
     // the visits: blocks before the core once, the core loop_count times, the rest once
@@ -1406,6 +1630,8 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
         kvq_ = kd && !strcmp(kd, "int8") ? 2 : 1;
         fprintf(stderr, "inkling: KV cache q8_0 (q.k %s)\n", kvq_ == 2 ? "int8 sdot4, q quantized" : "f32");
     }
+    S_ = std::max(1, std::min(8, o.n_slots));
+    npast_.assign(S_, 0);
     vis_.resize(order.size());
     for (size_t i = 0; i < order.size(); ++i) {
         Visit & v = vis_[i];
@@ -1413,12 +1639,13 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
         v.kv_rows = v.swa ? std::min(o.n_ctx, c.n_swa + T_) : o.n_ctx;   // a chunk's keys must not overwrite ones it reads
         // head-major [n_head_kv][kv_rows][head_dim]: a head's keys contiguous (decode attention streams them)
         if (kvq_) {   // q8_0: the int8 rows, then a f16 scale a 32 values (136 bytes a head's row, f16 256)
-            const size_t b = (size_t) v.kv_rows * CK + (size_t) v.kv_rows * HK * (D / 32) * 2;
-            v.k.alloc(b); v.v.alloc(b);
-        } else {
-            v.k.alloc((size_t) v.kv_rows * CK * 2); v.v.alloc((size_t) v.kv_rows * CK * 2);
-        }
-        v.conv.alloc((size_t) 3 * (2 * CK + 2 * E) * 4);
+            v.kvb = (size_t) v.kv_rows * CK + (size_t) v.kv_rows * HK * (D / 32) * 2;
+        } else v.kvb = (size_t) v.kv_rows * CK * 2;
+        v.kvb = (v.kvb + 255) & ~(size_t) 255;   // each slot's cache 256-byte aligned
+        v.k.alloc(v.kvb * S_); v.v.alloc(v.kvb * S_);
+        convn_ = (size_t) 3 * (2 * CK + 2 * E);
+        v.conv.alloc(convn_ * 4 * S_);
+        G9_CK(hipMemset(v.conv.p, 0, v.conv.n));
     }
     const int H = c.n_head[0], CQ = H * D, F = c.expert_ff, KU = c.n_expert_used, T = T_;
     const size_t mx = (size_t) std::max({CQ, 2 * E, 2 * F, E});
@@ -1437,7 +1664,7 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     cg_.alloc((size_t) T * 4 * std::max(c.gate_rank, 1) * 4);   // up to 4 controls at once
     gu_.alloc((size_t) rows_max_ * 2 * F * 4);
     route_.alloc((size_t) T * c.n_expert * 4); sel_.alloc((size_t) T * 64 * 4);
-    logit_.alloc((size_t) (o.all_logits ? T : 1) * c.n_vocab * 4);   // forward(all) needs a row a token; else the last token's
+    logit_.alloc((size_t) std::max(o.all_logits ? T : 1, S_) * c.n_vocab * 4);   // decode_batch: a row a column   // forward(all) needs a row a token; else the last token's
     pool_rows_ = 2 * c.n_eval + 8;   // per visit: its input and its post-attention stream; prelude h, bank outputs, output
     pool_.alloc((size_t) pool_rows_ * T * E * 4);
     ares_.alloc((size_t) T * MAXS * nb(E) * 5 * 4);
@@ -1451,24 +1678,37 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     taus_.alloc((size_t) o.n_ctx * 4);
     G9_CK(hipMemcpy(taus_.p, tau.data(), (size_t) o.n_ctx * 4, hipMemcpyHostToDevice));
     hrow_.resize((size_t) T * E + 16);
-    stg_.alloc((size_t) (E + 16) * 4);
+    stg_.alloc((size_t) (S_ * E + 16) * 4);   // decode_batch: S_ embedded rows
     // last, so the buffers above keep the addresses they had before the split (UD decode -0.8 % otherwise)
     if (att_sp_ < 1) att_sp_ = 1;
-    apart_.alloc((size_t) H * std::max(att_sp_, 16) * (c.head_dim + 2) * 4); acnt_.alloc((size_t) H * 4);
-    G9_CK(hipMemsetAsync(acnt_.p, 0, (size_t) H * 4, st_));   // on st_: ordered before the first attention launch
+    apart_.alloc((size_t) S_ * H * std::max(att_sp_, 16) * (c.head_dim + 2) * 4); acnt_.alloc((size_t) S_ * H * 4);   // a column each
+    G9_CK(hipMemsetAsync(acnt_.p, 0, (size_t) S_ * H * 4, st_));   // on st_: ordered before the first attention launch
+    // greedy chain: the q8_0 embedding on the device (after the buffers above, which keep their addresses)
+    chain_ = emb_->type == GGML_TYPE_Q8_0 && emb_->ne[0] == E && (!getenv("G9_INK_CHAIN") || atoi(getenv("G9_INK_CHAIN")) != 0);
+    if (chain_) {
+        const size_t eb = ggml_row_size(emb_->type, emb_->ne[0]) * emb_->ne[1];
+        emb_dev_.alloc(eb);
+        // Avoid registering the entire file-backed embedding with KFD at startup.
+        upload_pageable(emb_dev_.p, f.data(*emb_), eb, st_);
+        step_.alloc();
+        amp_.alloc((size_t) nb(c.n_vocab) * 8 + 64);
+        G9_CK(hipMemset(amp_.p, 0, amp_.n));
+        G9_CK(hipHostMalloc((void **) &hst_, (4 + 32) * sizeof(int), hipHostMallocDefault));
+        for (auto & e : ev_) G9_CK(hipEventCreateWithFlags(&e, hipEventDisableTiming));
+    }
+    if (!step_.ok()) step_.alloc();   // decode_batch's columns (the chain allocated it above)
     reset();
 }
 
 Inkling::~Inkling() {
-    for (int i = 0; i < NGRAPH; ++i) {
-        if (gexec_[i]) (void) hipGraphExecDestroy(gexec_[i]);
-        if (graph_[i]) (void) hipGraphDestroy(graph_[i]);
-    }
+    for (auto & e : ev_) if (e) (void) hipEventDestroy(e);
+    if (hst_) (void) hipHostFree(hst_);
+    if (tkh_) (void) hipHostFree(tkh_);
     if (st_) (void) hipStreamDestroy(st_);
 }
 
 void Inkling::reset() {
-    for (Visit & v : vis_) G9_CK(hipMemsetAsync(v.conv.p, 0, v.conv.n, st_));
+    for (Visit & v : vis_) G9_CK(hipMemsetAsync(v.conv.as<float>() + (size_t) slot_ * convn_, 0, convn_ * 4, st_));
     pend_ = PendConv{};   // a deferred post conv / expert sum of the old sequence must not run in the new one
     pmoe_ = PendMoe{};
     n_past_ = 0;
@@ -1477,10 +1717,18 @@ void Inkling::reset() {
 std::vector<StateRegion> Inkling::state_regions() {
     std::vector<StateRegion> r;
     for (Visit & v : vis_) {
-        r.push_back({v.conv.p, v.conv.n});
-        if (v.swa) { r.push_back({v.k.p, v.k.n}); r.push_back({v.v.p, v.v.n}); }
+        r.push_back({v.conv.as<float>() + (size_t) slot_ * convn_, convn_ * 4});
+        if (v.swa) { r.push_back({(char *) v.k.p + slot_ * v.kvb, v.kvb}); r.push_back({(char *) v.v.p + slot_ * v.kvb, v.kvb}); }
     }
     return r;
+}
+
+void Inkling::use_slot(int s) {
+    if (s < 0 || s >= S_) throw std::runtime_error("inkling: slot out of range");
+    if (s == slot_) return;
+    npast_[slot_] = n_past_;
+    slot_ = s;
+    n_past_ = npast_[s];
 }
 
 float * Inkling::pool_new() {
@@ -1502,14 +1750,35 @@ void Inkling::attn_res(const std::vector<const float *> & states, const float * 
         }
         else flush();
     }
-    k_ares_dot<<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>(), cv);
-    k_ares_out<<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out);
+    if ((nt_ == 1 || bat_) && nq == 1)
+        k_ares_dot<1><<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>(), cv);
+    else k_ares_dot<0><<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>(), cv);
+    if (n == 2304 && (nt_ == 1 || bat_)) {
+        switch (S) {
+            case 2: k_ares_out<2><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out); return;
+            case 3: k_ares_out<3><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out); return;
+            case 4: k_ares_out<4><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out); return;
+            case 5: k_ares_out<5><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out); return;
+        }
+    }
+    k_ares_out<0><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out);
 }
 
 void Inkling::mvd(const float * W, int K, int N, const float * x, float * out) {
     static const int rb = getenv("G9_INK_F32R") ? atoi(getenv("G9_INK_F32R")) : 4;   // rows a block (1: the old launch)
     // G9_INK_F32G (default 1): 32+ tokens through k_gemm_f32 (changes the sums: KLD-gated); 0: k_mv_f32_blk8
     static const bool gm = !getenv("G9_INK_F32G") || atoi(getenv("G9_INK_F32G")) != 0;
+    if (bat_) {   // decode_batch: decode's kernels, a column each (blockIdx.y)
+        if (K == 2304 && nt_ >= 2 && nt_ <= 4) {
+            if (nt_ == 2) k_router_cols<2><<<N, 256, 0, st_>>>(W, x, out, N);
+            if (nt_ == 3) k_router_cols<3><<<N, 256, 0, st_>>>(W, x, out, N);
+            if (nt_ == 4) k_router_cols<4><<<N, 256, 0, st_>>>(W, x, out, N);
+            return;
+        }
+        if (K >= 1024) k_mv_f32_blk<<<dim3(N, nt_), 256, 0, st_>>>(W, x, out, K, N);
+        else k_mv_f32<<<dim3((N + 3) / 4, nt_), 256, 0, st_>>>(W, x, out, K, N);
+        return;
+    }
     if (gm && nt_ >= 32 && K >= 256 && N >= 256) {   // narrow N: too few blocks (router 128, sink 24 slower than blk8)
         k_gemm_f32<<<dim3((N + 63) / 64, (nt_ + 63) / 64), 256, 0, st_>>>(W, x, out, K, N, nt_);
         return;
@@ -1534,7 +1803,7 @@ void Inkling::control(int nc, const float * const * x, const float * const * msg
     }
     bool v4 = R % 4 == 0;
     for (int c = 0; c < nc; ++c) v4 = v4 && (uintptr_t) t.gain[c] % 16 == 0 && (uintptr_t) t.fgt[c] % 16 == 0;
-    if (nt_ > 1 && v4) {
+    if (nt_ > 1 && v4 && !bat_) {   // (decode_batch: the decode kernels below, a column each)
         // G9_INK_CTLG (default 1): R == 64 through k_ctl_down_g (changes the sums: KLD-gated); 0: k_ctl_down4
         static const bool cgm = !getenv("G9_INK_CTLG") || atoi(getenv("G9_INK_CTLG")) != 0;
         if (cgm && R == 64) k_ctl_down_g<<<dim3(nc, (nt_ + 15) / 16), 256, 0, st_>>>(t, E, 1e-6f, cg_.as<float>(), nt_);
@@ -1551,7 +1820,7 @@ void Inkling::control(int nc, const float * const * x, const float * const * msg
 bool Inkling::mmq_dense(const DevMat & W, const void * xq, float * out) {
     static const bool on = !getenv("G9_INK_DMMQ") || atoi(getenv("G9_INK_DMMQ")) != 0;
     const int t8 = (nt_ + 7) & ~7;
-    if (!on || nt_ < 8 || t8 > T_) return false;
+    if (!on || bat_ || nt_ < 8 || t8 > T_) return false;   // decode_batch: the matvec kernels (solo-identical)
     const int nc = mv_mmq_cols(W);
     if (!nc) return false;
     if (nc != dit_nc_) {   // items (matrix 0 | rows << 16, first row) for each chunk size t, rows padded to 8
@@ -1617,6 +1886,10 @@ void Inkling::conv(const float * x, const float * w, float * st, int C, const fl
         return;
     }
     if (pm.out) moe_sum(pm);
+    if (bat_) {   // decode_batch: a column a sequence, each on its slot's state
+        k_conv<<<dim3(nb(C), nt_), 256, 0, st_>>>(x, w, st, C, dyn, heads, scale, out, res, nt_, step_.dev()->s, (int64_t) convn_);
+        return;
+    }
     if (nt_ > 1 && !dyn) {   // prefill: the tokens in parallel, then the state shift
         k_conv_n<<<dim3(nb(C), nt_), 256, 0, st_>>>(x, w, st, C, scale, out, res);
         k_conv_shift<<<nb(C), 256, 0, st_>>>(x, nt_, st, C);
@@ -1634,11 +1907,26 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
     int * ids = sel_.as<int>();
     float * wts = (float *) (sel_.as<int>() + (size_t) T_ * 32);
     if (c.n_expert > 256 || K > 32) throw std::runtime_error("inkling: router sizes");
-    k_route<<<T, 256, 0, st_>>>(route_.as<float>(), Vf(p + "exp_probs_b.bias"), c.n_expert, K, c.expert_weights_scale, ids, wts);
+    if (c.n_expert == 128 && K == 8 && (T == 1 || bat_))
+        k_rank128<<<T, 1024, 0, st_>>>(route_.as<float>(), Vf(p + "exp_probs_b.bias"), c.expert_weights_scale, ids, wts);
+    else k_route<<<T, 256, 0, st_>>>(route_.as<float>(), Vf(p + "exp_probs_b.bias"), c.n_expert, K, c.expert_weights_scale, ids, wts);
     const DevMat & Wgu = M(p + "ffn_gate_up_exps.weight");
     const DevMat & Wdn = M(p + "ffn_down_exps.weight");
     if (!Wgu.quant() || !Wdn.quant()) throw std::runtime_error("inkling: float expert matrices not supported");
     const float * sgu = Vf(p + "ffn_gate_up_exps.scale"), * sdn = Vf(p + "ffn_down_exps.scale");
+    if (bat_ && T > 1) {   // decode_batch: each column's K experts as decode runs them (no host sync); down: all T K at once
+        const size_t xr = (size_t) (E / QK8) * Q8_BYTES;
+        // The eight selected experts for a token share its activation row.
+        if (K != 8 || !mv_q8_gate8(Wgu, ids, T, xq, gu_.as<float>(), st_)) {
+            for (int t = 0; t < T; ++t)
+                if (!mv_q8_ids(Wgu, ids + t * K, K, (const char *) xq + t * xr, 0, gu_.as<float>() + (size_t) t * K * 2 * F, 2 * F, st_))
+                    throw std::runtime_error("inkling: no grouped kernel for gate_up");
+        }
+        k_situ<<<dim3(nb(F), T * K), 256, 0, st_>>>(gu_.as<float>(), F, ids, sgu, c.situ_beta, c.situ_linear_beta, nullptr, (Q8B *) q8h_.p);
+        if (!mv_q8_ids(Wdn, ids, T * K, q8h_.p, F / QK8, dn_.as<float>(), E, st_)) throw std::runtime_error("inkling: no grouped kernel for down");
+        k_moe_sum<<<dim3(nb(E), T), 256, 0, st_>>>(dn_.as<float>(), K, E, ids, wts, sdn, nullptr, out);
+        return;
+    }
     if (T > 1) {
         // prefill: the ids to the host, the T K (token, slot) pairs grouped by expert into rows; each expert's
         // matrices run once on all its rows
@@ -1830,18 +2118,18 @@ void Inkling::layer(int vi, const float * const * msgs) {
     float * q = q_.as<float>(), * rr = rr_.as<float>();
     if (c.rel_length > 64 || D != 128) throw std::runtime_error("inkling: k_qr / k_kv sizes");
     const bool fz = fuse_ && T == 1;
-    if (!(fz && mv_q8_pair(M(p + "attn_q.weight"), qq, q, M(p + "attn_gate.weight"), qq, gate_.as<float>(), st_))) {
-        mvq(M(p + "attn_q.weight"), xq, qq, q);
-        mvq(M(p + "attn_gate.weight"), xq, qq, gate_.as<float>());
-    }
-    if (!(fz && mv_q8_pair(M(p + "attn_k.weight"), qk, kc_.as<float>(), M(p + "attn_v.weight"), qv, vc_.as<float>(), st_))) {
-        mvq(M(p + "attn_k.weight"), xk, qk, kc_.as<float>());
-        mvq(M(p + "attn_v.weight"), xv, qv, vc_.as<float>());
-    }
+    // G9_INK_QUAD (default 1): the q, gate, k and v matvecs in one launch; 0: the two pair launches
+    static const bool quad = !getenv("G9_INK_QUAD") || atoi(getenv("G9_INK_QUAD")) != 0;
+    const DevMat * qW[4] = {&M(p + "attn_q.weight"), &M(p + "attn_gate.weight"), &M(p + "attn_k.weight"), &M(p + "attn_v.weight")};
+    const void * qY[4] = {qq, qq, qk, qv};
+    float * qO[4] = {q, gate_.as<float>(), kc_.as<float>(), vc_.as<float>()};
     const float * dk = vs.swa ? nullptr : dk_.as<float>(), * dv = vs.swa ? nullptr : dv_.as<float>();
     static const bool fp32_multi = !getenv("G9_INK_MVMULTI") || atoi(getenv("G9_INK_MVMULTI")) != 0;   // 0: a launch each (A/B)
-    if (T == 1 && E >= 1024 && fp32_multi) {   // the small fp32 projections in one launch
-        MvJobs J{};
+    // G9_INK_QUADF (default 1): the fp32 jobs in the quad launch
+    static const bool quadf = !getenv("G9_INK_QUADF") || atoi(getenv("G9_INK_QUADF")) != 0;
+    F32Jobs J{};
+    J.K = E;
+    {
         auto add = [&](const float * W, int N, const float * x, float * y) {
             J.W[J.nj] = W; J.x[J.nj] = x; J.y[J.nj] = y; J.n0[J.nj + 1] = J.n0[J.nj] + N; ++J.nj;
         };
@@ -1851,7 +2139,32 @@ void Inkling::layer(int vi, const float * const * msgs) {
             add(V(p + "attn_k_conv_proj.weight"), c.l_cache * HK, xk, dk_.as<float>());
             add(V(p + "attn_v_conv_proj.weight"), c.l_cache * HK, xv, dv_.as<float>());
         }
-        k_mv_f32_multi<<<J.n0[J.nj], 256, 0, st_>>>(J, E);
+    }
+    // decode_batch (G9_INK_BQUAD = most columns, default 4; 0 off): the quad launch over the T columns (each column's sums
+    // the single path's), k_kvqr over the columns. Measured (inkbatch-test): B 2 136.6 -> 143.8, 4 170.3 -> 176.5,
+    // 8 213.5 -> 202.2 tok/s (the NT 8 quad slower than fastn), hence 4
+    static const int bqmax = getenv("G9_INK_BQUAD") ? atoi(getenv("G9_INK_BQUAD")) : 4;
+    const bool bquad = bqmax > 0 && T <= bqmax;
+    const bool fq = fz || (bat_ && bquad);
+    const bool qf = fq && quad && quadf && fp32_multi && E >= 1024;
+    bool fdone = false;
+    if (fq && quad && mv_q8_quad(qW, qY, qO, st_, qf ? &J : nullptr, T)) fdone = qf;
+    else {
+        if (!(fz && mv_q8_pair(M(p + "attn_q.weight"), qq, q, M(p + "attn_gate.weight"), qq, gate_.as<float>(), st_))) {
+            mvq(M(p + "attn_q.weight"), xq, qq, q);
+            mvq(M(p + "attn_gate.weight"), xq, qq, gate_.as<float>());
+        }
+        if (!(fz && mv_q8_pair(M(p + "attn_k.weight"), qk, kc_.as<float>(), M(p + "attn_v.weight"), qv, vc_.as<float>(), st_))) {
+            mvq(M(p + "attn_k.weight"), xk, qk, kc_.as<float>());
+            mvq(M(p + "attn_v.weight"), xv, qv, vc_.as<float>());
+        }
+    }
+    if (fdone) {
+    } else if (T == 1 && E >= 1024 && fp32_multi) {   // the small fp32 projections in one launch
+        MvJobs Mj{};
+        for (int i = 0; i < J.nj; ++i) { Mj.W[i] = J.W[i]; Mj.x[i] = J.x[i]; Mj.y[i] = J.y[i]; Mj.n0[i + 1] = J.n0[i + 1]; }
+        Mj.nj = J.nj;
+        k_mv_f32_multi<<<Mj.n0[Mj.nj], 256, 0, st_>>>(Mj, E);
     } else {
         mvd(V(p + "attn_rel.weight"), E, H * c.rel_length, xq, rr);
         mvd(V(p + "attn_sink_proj.weight"), E, H, xq, sink_.as<float>());
@@ -1861,37 +2174,52 @@ void Inkling::layer(int vi, const float * const * msgs) {
         }
     }
     // the conv states live in separate [3][C] slabs: k | v | attn out | ffn out
-    float * cs = vs.conv.as<float>();
+    // slots: the current slot's state; decode_batch: slot 0's, each kernel adds its column's slot (bs)
+    float * cs = vs.conv.as<float>() + (bat_ ? 0 : (size_t) slot_ * convn_);
+    __half * kcache = (__half *) ((char *) vs.k.p + (bat_ ? 0 : slot_ * vs.kvb)), * vcache = (__half *) ((char *) vs.v.p + (bat_ ? 0 : slot_ * vs.kvb));
+    const DStepSlot * bs = bat_ ? step_.dev()->s : nullptr;
+    const int64_t kvs = (int64_t) (vs.kvb / 2);
     float * sk = cs, * sv = cs + 3 * CK, * sa = cs + 6 * CK, * sf = cs + 6 * CK + 3 * E;
     const int pos0 = n_past_;
     const int ext = vs.swa ? c.n_swa : c.rel_extent;
-    if (!vs.swa && pos0 + T > vs.kv_rows) throw std::runtime_error("inkling: context full");
+    if (!bat_ && !vs.swa && pos0 + T > vs.kv_rows) throw std::runtime_error("inkling: context full");
     // K / V: conv (+ dynamic taps), K clip / V rms norm, into the f16 (or q8_0) cache; q clip (x tau); r clip (x tau) + the table
     const float cscale = 1.0f / sqrtf((dk ? 2.0f : 1.0f) * c.l_cache + 1.0f);
     const int ring = vs.swa ? vs.kv_rows : 0;
-    if (T > 1) {   // prefill: the tokens in parallel, then the state shifts
+    if (bat_ && bquad) {   // decode_batch: k_kvqr over the columns (k_kv's and k_qr's bodies, a column each)
+        auto * kkv = kvq_ ? k_kvqr<true> : k_kvqr<false>;
+        kkv<<<dim3(2 * HK + 2 * H, T), 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
+            dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, nullptr, q, V(p + "attn_q_clip.weight"), rr,
+            V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip, vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext,
+            tbl_.as<float>(), H, bs, (int64_t) convn_, kvs);
+    } else if (bat_) {   // decode_batch: a block a (kv head, K or V) and column
+        auto * kkv = kvq_ ? k_kv<true> : k_kv<false>;
+        kkv<<<dim3(2 * HK, T), 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
+                                              dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, nullptr, bs,
+                                              (int64_t) convn_, kvs);
+    } else if (T > 1) {   // prefill: the tokens in parallel, then the state shifts
         auto * kkv = kvq_ ? k_kv_n<true> : k_kv_n<false>;
         kkv<<<dim3(2 * HK, T), 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
-                                              dk, dv, cscale, c.qk_clip, c.eps, vs.k.as<__half>(), vs.v.as<__half>(), pos0, ring, vs.kv_rows);
+                                              dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows);
         k_conv_shift<<<nb(CK), 256, 0, st_>>>(kc_.as<float>(), T, sk, CK);
         k_conv_shift<<<nb(CK), 256, 0, st_>>>(vc_.as<float>(), T, sv, CK);
     } else if (fz) {
         auto * kkv = kvq_ ? k_kvqr<true> : k_kvqr<false>;
         kkv<<<2 * HK + 2 * H, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
-            dk, dv, cscale, c.qk_clip, c.eps, vs.k.as<__half>(), vs.v.as<__half>(), pos0, ring, vs.kv_rows, T, dpos_, q, V(p + "attn_q_clip.weight"), rr,
+            dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, dpos_, q, V(p + "attn_q_clip.weight"), rr,
             V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip, vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext,
-            tbl_.as<float>(), H);
+            tbl_.as<float>(), H, nullptr, 0, 0);
     } else {
         auto * kkv = kvq_ ? k_kv<true> : k_kv<false>;
         kkv<<<2 * HK, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK, dk, dv,
-                                     cscale, c.qk_clip, c.eps, vs.k.as<__half>(), vs.v.as<__half>(), pos0, ring, vs.kv_rows, T, dpos_);
+                                     cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, dpos_, nullptr, 0, 0);
     }
     // G9_INK_RTBL (default 1): prefill, the table by k_rtbl (k_qr's sums, 8 tokens a block); 0: k_qr's table
     static const bool rtb = !getenv("G9_INK_RTBL") || atoi(getenv("G9_INK_RTBL")) != 0;
-    const bool rt = T > 1 && !fz && rtb && c.rel_length % 4 == 0 && c.rel_length <= 64 && (uintptr_t) V(p + "attn_rel_bias.weight") % 16 == 0;
-    if (!fz) k_qr<<<dim3(2 * H, T), 128, 0, st_>>>(q, V(p + "attn_q_clip.weight"), c.qk_clip, rr, V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip,
+    const bool rt = T > 1 && !bat_ && !fz && rtb && c.rel_length % 4 == 0 && c.rel_length <= 64 && (uintptr_t) V(p + "attn_rel_bias.weight") % 16 == 0;
+    if (!fz && !(bat_ && bquad)) k_qr<<<dim3(2 * H, T), 128, 0, st_>>>(q, V(p + "attn_q_clip.weight"), c.qk_clip, rr, V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip,
                                           vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext, pos0, tbl_.as<float>(), H, dpos_,
-                                          rt ? rvb_.as<float>() : nullptr);
+                                          rt ? rvb_.as<float>() : nullptr, bs);
     if (rt) k_rtbl<<<dim3(H, (T + 7) / 8), 256, 0, st_>>>(rvb_.as<float>(), V(p + "attn_rel_bias.weight"), c.rel_length, ext, pos0, T, H,
                                                      tbl_.as<float>());
     const DevMat & Wo = M(p + "attn_output.weight");
@@ -1902,21 +2230,42 @@ void Inkling::layer(int vi, const float * const * msgs) {
     // f16 dot2). Measured (attnlab, 128 / 512 tokens): 2.3x / 3.5x the k_attn grid (H, T) on SWA layers, 2.4x / 3.9x on
     // full ones at 6K. Changes the sums (q rounded to f16): KLD-gated. G9_INK_PFA=0: k_attn.
     static const bool pfa = !getenv("G9_INK_PFA") || atoi(getenv("G9_INK_PFA")) != 0;
-    if (T > 1 && pfa && kvq_ == 0 && !aq && H == 3 * HK) {
-        k_attn_pf<8, 32><<<dim3(HK, (T + 7) / 8), 256, 0, st_>>>(q, vs.k.as<__half>(), vs.v.as<__half>(), H, T, pos0, vs.swa ? c.n_swa : 0, ring,
+    if (T > 1 && !bat_ && pfa && kvq_ == 0 && !aq && H == 3 * HK) {
+        k_attn_pf<8, 32><<<dim3(HK, (T + 7) / 8), 256, 0, st_>>>(q, kcache, vcache, H, T, pos0, vs.swa ? c.n_swa : 0, ring,
                                                          vs.kv_rows, tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D),
                                                          gate_.as<float>(), att_.as<float>());
     } else if (T == 1 && dsl_ && kvq_ == 0 && H == 3 * HK && D == 128) {
         // decode: k_attn_dec, a grid of the most splits the layer can use (the window layers keep at most n_swa keys)
         const int ns = dec_ns(vs.swa ? c.n_swa : 1 << 30);
-        k_attn_dec<64><<<dim3(HK, ns), 256, 0, st_>>>(q, vs.k.as<__half>(), vs.v.as<__half>(), pos0, vs.swa ? c.n_swa : 0, ring, vs.kv_rows,
+        k_attn_dec<64><<<dim3(HK, ns), 256, 0, st_>>>(q, kcache, vcache, pos0, vs.swa ? c.n_swa : 0, ring, vs.kv_rows,
                                                     tbl_.as<float>(), ext, 1.0f / sqrtf((float) D), sink_.as<float>(), gate_.as<float>(),
                                                     att_.as<float>(), aq ? (Q8B *) q8_.p : nullptr, apart_.as<float>(), (unsigned *) acnt_.p, dpos_);
+    } else if (bat_) {
+        // decode_batch: each column through the kernel decode would run at its position (forward / launch_decode):
+        // past damin keys k_attn_dec (f16 cache, 3 q heads a kv head), else past smin the split k_attn, else k_attn
+        static const bool da = !getenv("G9_INK_DA") || atoi(getenv("G9_INK_DA")) != 0;
+        static const int damin = getenv("G9_INK_DA_MIN") ? atoi(getenv("G9_INK_DA_MIN")) : 384;
+        const bool dec_ok = da && kvq_ == 0 && c.head_dim == 128 && H == 3 * HK && D == 128;
+        const int dlo = dec_ok ? damin : INT_MAX;
+        const bool sp_ok = att_sp_ > 1 && (!vs.swa || c.n_swa > att_smin_);
+        const int slo = sp_ok ? att_smin_ : INT_MAX;
+        const float sc = 1.0f / sqrtf((float) D);
+        if (dec_ok)
+            k_attn_dec<64><<<dim3(HK, dec_ns(vs.swa ? c.n_swa : 1 << 30), T), 256, 0, st_>>>(q, kcache, vcache, pos0, vs.swa ? c.n_swa : 0, ring,
+                vs.kv_rows, tbl_.as<float>(), ext, sc, sink_.as<float>(), gate_.as<float>(), att_.as<float>(), nullptr, apart_.as<float>(),
+                (unsigned *) acnt_.p, nullptr, bs, kvs, dlo);
+        if (sp_ok)
+            attn_kernel<true>(kvq_)<<<dim3(H, T, att_sp_), 256, 0, st_>>>(q, kcache, vcache, HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring,
+                vs.kv_rows, tbl_.as<float>(), ext, sink_.as<float>(), sc, gate_.as<float>(), att_.as<float>(), nullptr, nullptr, att_smin_,
+                apart_.as<float>(), (unsigned *) acnt_.p, bs, kvs, dlo, slo);
+        attn_kernel<false>(kvq_)<<<dim3(H, T, 1), 256, 0, st_>>>(q, kcache, vcache, HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring,
+            vs.kv_rows, tbl_.as<float>(), ext, sink_.as<float>(), sc, gate_.as<float>(), att_.as<float>(), nullptr, nullptr, att_smin_,
+            apart_.as<float>(), (unsigned *) acnt_.p, bs, kvs, dlo, slo);
     } else {
     auto * katt = nsp > 1 ? attn_kernel<true>(kvq_) : attn_kernel<false>(kvq_);
-    katt<<<dim3(H, T, nsp), 256, 0, st_>>>(q, vs.k.as<__half>(), vs.v.as<__half>(), HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring, vs.kv_rows,
+    katt<<<dim3(H, T, nsp), 256, 0, st_>>>(q, kcache, vcache, HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring, vs.kv_rows,
                                         tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D), gate_.as<float>(), att_.as<float>(), dpos_,
-                                        aq ? (Q8B *) q8_.p : nullptr, att_smin_, apart_.as<float>(), (unsigned *) acnt_.p);
+                                        aq ? (Q8B *) q8_.p : nullptr, att_smin_, apart_.as<float>(), (unsigned *) acnt_.p, nullptr, 0, 0, 0);
     }
     if (aq) mv_q8(Wo, 0, q8_.p, Wo.L.K / QK8, ao_.as<float>(), Wo.L.N, 1, st_);
     else mvx(Wo, att_.as<float>(), ao_.as<float>());
@@ -1951,35 +2300,174 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
     const int E = c.n_embd;
     if (nt < 1 || nt > T_) throw std::runtime_error("inkling: forward of 1 .. n_ubatch tokens");
     if (n_past_ + nt > o_.n_ctx) throw std::runtime_error("inkling: context full");
-    for (int t = 0; t < nt; ++t) embed_row(f_, *emb_, toks[t], hrow_.data() + (size_t) t * E);
-    // decode: one graph launch (captured on the first decode). G9_INK_GRAPH=0: the kernels one by one (A/B)
-    static const bool use_graph = (!getenv("G9_INK_GRAPH") || atoi(getenv("G9_INK_GRAPH")) != 0) && !getenv("G9_INK_CHECK");
+    // decode: one graph launch (dgraph.h, captured on the first decode of each variant). G9_GRAPH=0 (all engines) or
+    // G9_INK_GRAPH=0: the kernels one by one (A/B)
+    const bool use_graph = ink_graphs();
+    if (nt == 1 && !all && chain_ && !img_rows_) {   // the step embeds on the device: only {token, position} goes up (DStepBuf::set:
+        // a kernel; an 8-byte host-to-device copy is not ordered before the replay's first kernel on ROCm)
+        step_.set(st_, 0, toks[0], n_past_);
+        launch_decode();
+        n_past_ += 1;
+        nt_ = 1;
+        return logit_.as<float>();
+    }
+    for (int t = 0; t < nt; ++t) {
+        if (img_rows_ && img_rows_[t]) std::memcpy(hrow_.data() + (size_t) t * E, img_rows_[t], (size_t) E * 4);
+        else embed_row(f_, *emb_, toks[t], hrow_.data() + (size_t) t * E);
+    }
     asplit_ = nt == 1 && !all && att_sp_ > 1 && n_past_ + 1 > att_smin_;
     // k_attn_dec (G9_INK_DA, default 1; graph 2) past G9_INK_DA_MIN keys (default 384): below it k_attn is as fast or
     // faster in the engine (UD tg128: short prompt 84.4 vs 83.3, 319-token 81.1 vs 81.0, 786-token 75.8 vs 78.9 tok/s)
     static const bool da = !getenv("G9_INK_DA") || atoi(getenv("G9_INK_DA")) != 0;
     static const int damin = getenv("G9_INK_DA_MIN") ? atoi(getenv("G9_INK_DA_MIN")) : 384;
     dsl_ = nt == 1 && !all && da && kvq_ == 0 && c.head_dim == 128 && n_past_ + 1 > damin;
-    if (nt == 1 && !all && use_graph) {
+    if (nt == 1 && !all && use_graph && !img_rows_) {
         std::memcpy(hrow_.data() + E, &n_past_, sizeof(int));
         G9_CK(hipMemcpyAsync(stg_.p, hrow_.data(), (size_t) (E + 1) * 4, hipMemcpyHostToDevice, st_));
         const int gi = dsl_ ? 2 : asplit_ ? 1 : 0;
-        if (!gexec_[gi]) {
-            dpos_ = (const int *) (stg_.as<float>() + E);
-            G9_CK(hipStreamBeginCapture(st_, hipStreamCaptureModeRelaxed));
-            run(stg_.as<float>(), 1, false);
-            G9_CK(hipStreamEndCapture(st_, &graph_[gi]));
-            dpos_ = nullptr;
-            G9_CK(hipGraphInstantiate(&gexec_[gi], graph_[gi], nullptr, nullptr, 0));
-        }
-        G9_CK(hipGraphLaunch(gexec_[gi], st_));
+        dpos_ = (const int *) (stg_.as<float>() + E);
+        dg_.launch(DGraphs::key(1, gi + 16 * slot_), st_, [&] { run(stg_.as<float>(), 1, false); });
+        dpos_ = nullptr;
     } else {
-        G9_CK(hipMemcpyAsync(inp_.p, hrow_.data(), (size_t) nt * E * 4, hipMemcpyHostToDevice, st_));
+        // An unaligned 1024 x 2304 prefill can register 2305 host pages, independently
+        // of the embedding table. Keep the small decode path as a single async copy.
+        const size_t bytes = (size_t) nt * E * 4;
+        if (bytes > 64 * 1024) upload_pageable(inp_.p, hrow_.data(), bytes, st_);
+        else G9_CK(hipMemcpyAsync(inp_.p, hrow_.data(), bytes, hipMemcpyHostToDevice, st_));
         run(inp_.as<float>(), nt, all);
     }
     n_past_ += nt;
     nt_ = all ? nt : 1;
     return logit_.as<float>();
+}
+
+const float * Inkling::forward_rows(const int * toks, const float * const * rows, int nt) {
+    img_rows_ = rows;
+    try { forward(toks, nt, false); } catch (...) { img_rows_ = nullptr; throw; }
+    img_rows_ = nullptr;
+    return logit_.as<float>();
+}
+
+void Inkling::launch_decode() {
+    const InklingConfig & c = c_;
+    static const bool da = !getenv("G9_INK_DA") || atoi(getenv("G9_INK_DA")) != 0;
+    static const int damin = getenv("G9_INK_DA_MIN") ? atoi(getenv("G9_INK_DA_MIN")) : 384;
+    asplit_ = att_sp_ > 1 && n_past_ + 1 > att_smin_;
+    dsl_ = da && kvq_ == 0 && c.head_dim == 128 && n_past_ + 1 > damin;
+    const int gi = dsl_ ? 2 : asplit_ ? 1 : 0;
+    auto step = [&] {   // the whole step: embed step_'s token, the layers, the argmax into step_ (next token, position)
+        k_embed_q8<<<1, 256, 0, st_>>>((const uint8_t *) emb_dev_.p, (int64_t) ggml_row_size(emb_->type, emb_->ne[0]),
+                                       step_.tok(), stg_.as<float>(), c.n_embd);
+        run(stg_.as<float>(), 1, false);
+    };
+    dpos_ = step_.pos();   // the position from the step struct
+    if (ink_graphs()) dg_.launch(DGraphs::key(1, 8 + gi + 16 * slot_), st_, step);
+    else step();
+    dpos_ = nullptr;
+}
+
+const float * Inkling::decode_batch(const int * slots, const int * toks, int B) {
+    if (B < 1 || B > 8 || B > S_ || B > T_) throw std::runtime_error("inkling: decode_batch of 1 .. min(8, n_slots) columns");
+    if (B == 1) {   // the single-sequence decode of that slot
+        const int old = slot_;
+        use_slot(slots[0]);
+        const float * r = forward(toks, 1, false);
+        use_slot(old);
+        return r;
+    }
+    const InklingConfig & c = c_;
+    const int E = c.n_embd;
+    npast_[slot_] = n_past_;
+    int pos[8];
+    for (int b = 0; b < B; ++b) {
+        if (slots[b] < 0 || slots[b] >= S_) throw std::runtime_error("inkling: slot out of range");
+        for (int a = 0; a < b; ++a) if (slots[a] == slots[b]) throw std::runtime_error("inkling: decode_batch slots must differ");
+        pos[b] = npast_[slots[b]];
+        if (pos[b] + 1 > o_.n_ctx) throw std::runtime_error("inkling: context full");
+    }
+    step_.set_n(st_, B, toks, pos, slots);
+    flush();
+    bat_ = true; asplit_ = false; dsl_ = false;
+    try {
+        if (chain_) {   // the rows embedded on the device from the step struct: one graph a B
+            auto step = [&] {
+                for (int b = 0; b < B; ++b)
+                    k_embed_q8<<<1, 256, 0, st_>>>((const uint8_t *) emb_dev_.p, (int64_t) ggml_row_size(emb_->type, emb_->ne[0]), step_.tok(b),
+                                                   stg_.as<float>() + (size_t) b * E, E);
+                run(stg_.as<float>(), B, false);
+            };
+            if (ink_graphs()) dg_.launch(DGraphs::key(B, 0), st_, step);
+            else step();
+        } else {
+            for (int b = 0; b < B; ++b) embed_row(f_, *emb_, toks[b], hrow_.data() + (size_t) b * E);
+            G9_CK(hipMemcpyAsync(inp_.p, hrow_.data(), (size_t) B * E * 4, hipMemcpyHostToDevice, st_));
+            run(inp_.as<float>(), B, false);
+        }
+    } catch (...) { bat_ = false; throw; }
+    bat_ = false;
+    for (int b = 0; b < B; ++b) npast_[slots[b]] += 1;
+    n_past_ = npast_[slot_];
+    nt_ = B; all_ = true;
+    return logit_.as<float>();
+}
+
+void Inkling::topk_rows(int B, int K, int32_t * ids, float * vals) {
+    if (K < 1 || K > 64 || B < 1 || B > S_) throw std::runtime_error("inkling: topk_rows sizes");
+    const int n = c_.n_vocab_unpadded, nb = (n + 4095) / 4096, m = nb * K;
+    if (!tkh_) {
+        tkv_.alloc((size_t) 8 * 2 * nb * 64 * 4 + 1024); tki_.alloc((size_t) 8 * 2 * nb * 64 * 4 + 1024);
+        G9_CK(hipHostMalloc((void **) &tkh_, 8 * 128 * 4, hipHostMallocDefault));
+    }
+    // Keep the B candidate rows contiguous. The final B x K winners
+    // fit in each half of the existing 8 x 128 host buffer.
+    float * cv = tkv_.as<float>(), * fv = cv + B * m;
+    int * ci = tki_.as<int>(), * fi = ci + B * m;
+    k_topk<4><<<dim3(nb, B), 1024, 0, st_>>>(logit_.as<float>(), nullptr, n, K, cv, ci, c_.n_vocab, m);
+    if (nb <= 64 && K >= 16) k_merge64<<<B, 256, 0, st_>>>(cv, ci, nb, K, fv, fi);
+    else if (m <= 4096) k_topk<4><<<dim3(1, B), 1024, 0, st_>>>(cv, ci, m, K, fv, fi, m, K);
+    else k_topk<16><<<dim3(1, B), 1024, 0, st_>>>(cv, ci, m, K, fv, fi, m, K);
+    G9_CK(hipMemcpyAsync(tkh_, fv, B * K * 4, hipMemcpyDeviceToHost, st_));
+    G9_CK(hipMemcpyAsync(tkh_ + 512, fi, B * K * 4, hipMemcpyDeviceToHost, st_));
+    G9_CK(hipStreamSynchronize(st_));
+    memcpy(vals, tkh_, B * K * 4); memcpy(ids, tkh_ + 512, B * K * 4);
+}
+
+void Inkling::decode_next() {
+    if (!chain_) throw std::runtime_error("inkling: decode_next needs the greedy chain");
+    if (n_past_ + 1 > o_.n_ctx) throw std::runtime_error("inkling: context full");
+    launch_decode();
+    n_past_ += 1;
+    nt_ = 1;
+    all_ = false;
+}
+
+void Inkling::argmax_async(int slot) {
+    G9_CK(hipMemcpyAsync(hst_ + (slot & 3), step_.tok(), 4, hipMemcpyDeviceToHost, st_));
+    G9_CK(hipEventRecord(ev_[slot & 3], st_));
+}
+
+void Inkling::topk_to_host(int K, int32_t * ids, float * vals) {
+    if (K < 1 || K > 64) throw std::runtime_error("inkling: top-k 1 .. 64");
+    const int n = c_.n_vocab_unpadded, nb = (n + 4095) / 4096, m = nb * K;
+    if (!tkh_) {
+        tkv_.alloc((size_t) 8 * 2 * nb * 64 * 4 + 1024); tki_.alloc((size_t) 8 * 2 * nb * 64 * 4 + 1024);
+        G9_CK(hipHostMalloc((void **) &tkh_, 8 * 128 * 4, hipHostMallocDefault));
+    }
+    const float * src = logit_.as<float>() + (size_t) (all_ ? nt_ - 1 : 0) * c_.n_vocab;
+    float * cv = tkv_.as<float>(); int * ci = (int *) tki_.p;
+    k_topk<4><<<nb, 1024, 0, st_>>>(src, nullptr, n, K, cv, ci);
+    float * fv = cv + m; int * fi = ci + m;
+    if (m <= 4096) k_topk<4><<<1, 1024, 0, st_>>>(cv, ci, m, K, fv, fi);
+    else k_topk<16><<<1, 1024, 0, st_>>>(cv, ci, m, K, fv, fi);
+    G9_CK(hipMemcpyAsync(tkh_, fv, K * 4, hipMemcpyDeviceToHost, st_));
+    G9_CK(hipMemcpyAsync(tkh_ + 64, fi, K * 4, hipMemcpyDeviceToHost, st_));
+    G9_CK(hipStreamSynchronize(st_));
+    memcpy(vals, tkh_, (size_t) K * 4); memcpy(ids, tkh_ + 64, (size_t) K * 4);
+}
+
+int Inkling::argmax_wait(int slot) {
+    G9_CK(hipEventSynchronize(ev_[slot & 3]));
+    return hst_[slot & 3];
 }
 
 void Inkling::run(const float * in, int nt, bool all) {
@@ -1989,6 +2477,14 @@ void Inkling::run(const float * in, int nt, bool all) {
     pool_n_ = 0;
     float * h0 = pool_new();
     k_rms<<<nt, 256, 0, st_>>>(in, V("token_embd_norm.weight"), h0, E, c.eps);
+    // forward_rows: image rows bypass the input norm (llama.cpp inkling2: build_norm only when ubatch.token)
+    for (int t = 0; img_rows_ && t < nt;) {
+        if (!img_rows_[t]) { ++t; continue; }
+        int e = t;
+        while (e < nt && img_rows_[e]) ++e;
+        G9_CK(hipMemcpyAsync(h0 + (size_t) t * E, in + (size_t) t * E, (size_t) (e - t) * E * 4, hipMemcpyDeviceToDevice, st_));
+        t = e;
+    }
     curp_ = h0;
     std::vector<const float *> & blocks = blocks_;
     blocks.clear();
@@ -2020,11 +2516,18 @@ void Inkling::run(const float * in, int nt, bool all) {
     // output: the depth mix for every token, the head for every token (all) or the last
     std::vector<const float *> st = blocks; st.push_back(curp_);
     attn_res(st, V("output_res_query.weight"), 1, xm_.as<float>());
-    const float * xs[1] = {all ? xm_.as<float>() : xm_.as<float>() + (size_t) (nt - 1) * E}, * ow[1] = {V("output_norm.weight")};
-    if (!all) nt_ = 1;
+    const bool allr = all || bat_;   // decode_batch: a logits row a column
+    const float * xs[1] = {allr ? xm_.as<float>() : xm_.as<float>() + (size_t) (nt - 1) * E}, * ow[1] = {V("output_norm.weight")};
+    if (!allr) nt_ = 1;
     rms_q8(1, xs, ow, inp_.as<float>(), q8n_.p);
     mvq(M("output.weight"), inp_.as<float>(), q8n_.p, logit_.as<float>());
-    k_softcap<<<nb((int64_t) nt_ * c.n_vocab), 256, 0, st_>>>(logit_.as<float>(), (int64_t) nt_ * c.n_vocab, c.softcap);
+    if (chain_ && nt_ == 1) {
+        float * pv = amp_.as<float>();
+        int * pi = (int *) (pv + nb(c.n_vocab));
+        k_softcap_am<<<nb(c.n_vocab), 256, 0, st_>>>(logit_.as<float>(), c.n_vocab, c.n_vocab_unpadded, c.softcap, pv, pi,
+                                                    (unsigned *) (pi + nb(c.n_vocab)), step_.tok(), dpos_, n_past_ + nt);
+    } else
+        k_softcap<<<nb((int64_t) nt_ * c.n_vocab), 256, 0, st_>>>(logit_.as<float>(), (int64_t) nt_ * c.n_vocab, c.softcap);
     flush();
 }
 

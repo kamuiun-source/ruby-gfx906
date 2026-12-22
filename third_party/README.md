@@ -10,6 +10,8 @@ whose headers Ruby's kernels include (`common.cuh`, `vecdotq.cuh`). The CUDA / H
 
 Local changes:
 
+- `common/parsers/qwen3-coder.cpp`: tool-call parameters are accepted in any order (upstream wants optional ones after
+  the required ones, and the whole call fails otherwise). Test: `tools/g9-q4fuzz`.
 - `common/jinja/value.cpp`, `common/jinja/value.h`: `tojson` takes `sort_keys` (the Inkling chat template calls
   `tojson(sort_keys=true)` for tools). The default keeps insertion order, as upstream.
 - `src/llama-vocab.cpp`: the `qwen4` pre-tokenizer (Qwen4-35B-A3B), mapped as upstream 15dd330 maps it: the

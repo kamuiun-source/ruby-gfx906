@@ -4,11 +4,17 @@
 #include <set>
 #include <cmath>
 #include <cstdio>
+#include <algorithm>
+#include <climits>
 
 namespace g9 {
 
 static void need(bool c, const std::string & what) {
     if (!c) throw std::runtime_error("config: " + what);
+}
+// a 2.1.3 check of a crafted or mismatched file (G9_LOAD_CHECK=0: skipped, as 2.1.2)
+static void need2(bool c, const std::string & what) {
+    if (load_checks()) need(c, what);
 }
 
 int QwenConfig::n_attn_layers() const {
@@ -43,7 +49,12 @@ size_t QwenConfig::moe_token_bytes() const {
 static int count_blocks(const GGUFFile & f) {
     std::set<int> b;
     for (auto & t : f.tensors())
-        if (t.name.rfind("blk.", 0) == 0) b.insert(std::stoi(t.name.substr(4)));
+        if (t.name.rfind("blk.", 0) == 0) {
+            if (!load_checks()) { b.insert(std::stoi(t.name.substr(4))); continue; }
+            const int i = blk_index(t.name);
+            need(i >= 0 && i < 4096, "tensor " + t.name + ": not blk.<0 .. 4095>.<name>");
+            b.insert(i);
+        }
     int n = b.empty() ? 0 : *b.rbegin() + 1;
     need((int) b.size() == n, "block indices are not contiguous");
     return n;
@@ -51,12 +62,14 @@ static int count_blocks(const GGUFFile & f) {
 
 static QwenConfig load_qwen(const GGUFFile & f) {
     QwenConfig c;
-    c.qwen4 = f.arch() == "qwen4exp";
+    c.qwen4 = f.arch() == "qwen4exp" || f.arch() == "clef2";
     c.moe = f.arch() == "qwen35moe" || c.qwen4;
     c.n_layer_all = (int) f.get_int(".block_count");
     c.n_nextn = (int) f.get_int(".nextn_predict_layers", 0);
     c.n_layer = c.n_layer_all - c.n_nextn;
+    need2(c.n_layer_all >= 1 && c.n_layer_all <= 4096 && c.n_nextn >= 0 && c.n_layer >= 1, "block_count / nextn_predict_layers");
     c.n_embd = (int) f.get_int(".embedding_length");
+    need2(c.n_embd > 0 && c.n_embd % 32 == 0, "embedding_length (a positive multiple of 32)");
     if (c.moe) {   // no feed_forward_length: the experts' and the shared expert's widths
         c.n_expert = (int) f.get_int(".expert_count");
         c.n_expert_used = (int) f.get_int(".expert_used_count");
@@ -74,6 +87,7 @@ static QwenConfig load_qwen(const GGUFFile & f) {
     c.n_ctx_train = (int) f.get_int(".context_length");
     c.n_head = (int) f.get_int(".attention.head_count");
     c.n_head_kv = (int) f.get_int(".attention.head_count_kv");
+    need2(c.n_head > 0 && c.n_head_kv > 0 && c.n_head % c.n_head_kv == 0, "attention head counts");
     c.head_dim = (int) f.get_int(".attention.key_length", c.n_embd / c.n_head);
     need((int) f.get_int(".attention.value_length", c.head_dim) == c.head_dim, "key_length != value_length");
     c.eps = (float) f.get_f(".attention.layer_norm_rms_epsilon");
@@ -91,6 +105,7 @@ static QwenConfig load_qwen(const GGUFFile & f) {
     c.ssm_state = (int) f.get_int(".ssm.state_size");
     c.ssm_v_heads = (int) f.get_int(".ssm.time_step_rank");
     c.ssm_k_heads = (int) f.get_int(".ssm.group_count");
+    need2(c.ssm_v_heads > 0 && c.ssm_k_heads > 0 && c.ssm_state > 0 && c.ssm_conv >= 1, "ssm head counts / state / conv kernel");
     need(c.ssm_inner % c.ssm_v_heads == 0, "ssm inner % v heads");
     need(c.head_v_dim() == c.ssm_state, "head_v_dim != state size (ggml_gated_delta_net needs S_k == S_v)");
     need(c.ssm_v_heads % c.ssm_k_heads == 0, "v heads % k heads");
@@ -105,6 +120,8 @@ static QwenConfig load_qwen(const GGUFFile & f) {
     const TensorInfo & emb = f.at("token_embd.weight");
     need(emb.ne[0] == c.n_embd, "token_embd width");
     c.n_vocab = (int) emb.ne[1];
+    if (const TensorInfo * o = f.find("output.weight"))   // the logits are n_vocab wide
+        need2(o->ne[0] == c.n_embd && o->ne[1] == c.n_vocab && o->ne[2] == 1, "output.weight shape vs token_embd");
     need(count_blocks(f) == c.n_layer_all || count_blocks(f) == c.n_layer, "block count vs tensors");
     c.has_mtp = c.n_nextn > 0 && f.find("blk." + std::to_string(c.n_layer) + ".nextn.eh_proj.weight") != nullptr;
     auto ffn_check = [&](int il) {
@@ -182,6 +199,9 @@ static QwenConfig load_qwen(const GGUFFile & f) {
             need((int) c.ple_off.size() == c.ple_heads() && (int) c.ple_vocab.size() == c.ple_heads(), "ple heads");
             need((int64_t) c.ple_heads() * c.ple_dim == c.n_embd, "ple heads x dim != n_embd (ple_key / ple_value input)");
             need(c.ple_conv >= 1 && c.ple_conv <= 8, "ple conv kernel");
+            need2(c.ple_dim > 0 && c.ple_heads() <= 64, "ple heads (the gather takes <= 64 table rows a token)");
+            for (int h = 0; h < c.ple_heads(); ++h)
+                need2(c.ple_vocab[h] > 0 && c.ple_off[h] >= 0, "ple head " + std::to_string(h) + ": vocab size / offset");
         }
         // QSA indexer (compress_ratios: the pool size of the attention layers, 0 for GDN layers)
         if (f.has(".attention.indexer.head_count")) {
@@ -195,6 +215,18 @@ static QwenConfig load_qwen(const GGUFFile & f) {
         need(c.n_head / c.n_head_kv <= 8 && c.head_dim == 256, "qwen4 attention: gqa <= 8, head_dim 256");
     }
     return c;
+}
+
+void check_ple_table(const QwenConfig & c, const TensorInfo & t, const std::string & where) {
+    if (t.ne[0] != c.ple_dim) throw std::runtime_error("qwen4: n-gram table " + where + ": rows of " + std::to_string(t.ne[0]) +
+                                                       ", the model wants " + std::to_string(c.ple_dim));
+    if (!load_checks()) return;
+    int64_t rows = 0;
+    for (int h = 0; h < c.ple_heads(); ++h)   // load_qwen: offsets >= 0, sizes > 0
+        rows = std::max<int64_t>(rows, c.ple_off[h] > INT64_MAX - c.ple_vocab[h] ? INT64_MAX : c.ple_off[h] + c.ple_vocab[h]);
+    if (t.ne[1] < rows || t.ne[2] != 1 || t.ne[3] != 1)
+        throw std::runtime_error("qwen4: n-gram table " + where + " has " + std::to_string(t.ne[1]) + " rows; this model reads up to row " +
+                                 std::to_string(rows) + " (a table of another model or build?)");
 }
 
 std::vector<int> InklingConfig::eval_block() const {
@@ -285,6 +317,61 @@ static InklingConfig load_inkling(const GGUFFile & f) {
     return c;
 }
 
+static FlintConfig load_flint(const GGUFFile & f) {
+    FlintConfig c;
+    c.n_layer = (int) f.get_int(".block_count");
+    c.n_embd = (int) f.get_int(".embedding_length");
+    c.n_ff = (int) f.get_int(".feed_forward_length");
+    c.n_ctx_train = (int) f.get_int(".context_length");
+    c.n_head = (int) f.get_int(".attention.head_count");
+    c.n_head_kv = (int) f.get_int(".attention.head_count_kv");
+    c.head_dim = (int) f.get_int(".attention.key_length");
+    need(f.get_int(".attention.value_length") == c.head_dim, "flint: key_length != value_length");
+    c.n_swa = (int) f.get_int(".attention.sliding_window");
+    c.n_dense_lead = (int) f.get_int(".leading_dense_block_count");
+    c.n_expert = (int) f.get_int(".expert_count");
+    c.n_expert_used = (int) f.get_int(".expert_used_count");
+    c.expert_ff = (int) f.get_int(".expert_feed_forward_length");
+    c.shexp_ff = (int) f.get_int(".expert_shared_feed_forward_length");
+    c.gating = (int) f.get_int(".expert_gating_func");
+    c.weights_norm = f.get_int(".expert_weights_norm", 0) != 0;
+    c.weights_scale = (float) f.get_f(".expert_weights_scale", 1.0);
+    if (c.weights_scale == 0.0f) c.weights_scale = 1.0f;
+    c.eps = (float) f.get_f(".attention.layer_norm_rms_epsilon");
+    c.rope_base = (float) f.get_f(".rope.freq_base", 10000.0);
+    const auto sw = f.get_int_arr(".attention.sliding_window_pattern", c.n_layer), rp = f.get_int_arr(".attention.rope_pattern", c.n_layer);
+    need((int) sw.size() == c.n_layer && (int) rp.size() == c.n_layer, "flint: per-layer pattern length");
+    for (int i = 0; i < c.n_layer; ++i) { c.is_swa.push_back(sw[i] != 0); c.has_rope.push_back(rp[i] != 0); }
+    const TensorInfo & emb = f.at("token_embd.weight");
+    c.n_vocab = (int) emb.ne[1];
+    need(emb.ne[0] == c.n_embd, "flint: token_embd shape");
+    need(c.head_dim == 128, "flint: head_dim 128 only");
+    need(c.n_head % c.n_head_kv == 0 && c.n_head / c.n_head_kv == 8, "flint: 8 q heads a kv head only");
+    need(c.gating == 2, "flint: sigmoid expert gating only");
+    need(c.n_expert <= 256 && c.n_expert_used <= 32, "flint: router sizes");
+    need(!f.find("blk." + std::to_string(c.n_dense_lead) + ".exp_probs_b.bias"), "flint: expert bias not supported");
+    for (int b = 0; b < c.n_layer; ++b) {
+        const std::string p = "blk." + std::to_string(b) + ".";
+        need(f.at(p + "attn_q.weight").ne[1] == c.n_head * c.head_dim, p + "attn_q shape");
+        need(f.at(p + "attn_k.weight").ne[1] == c.n_head_kv * c.head_dim, p + "attn_k shape");
+        if (b >= c.n_dense_lead) need(f.at(p + "ffn_gate_exps.weight").ne[2] == c.n_expert, p + "ffn_gate_exps shape");
+    }
+    return c;
+}
+
+// Clef-2 is decision-only. Keep normal chat and generation entry points closed to it.
+ModelConfig load_clef_config(const GGUFFile & f) {
+    if (f.arch() != "clef2") throw std::runtime_error("expected Clef-2 GGUF");
+    ModelConfig m;
+    m.arch = Arch::QWEN35;
+    m.qwen = load_qwen(f);
+    if (m.qwen.n_embd != 2048 || f.get_int(".decision.routing_block_count") != 2 ||
+        f.get_int(".decision.block_count") != 4 || f.get_int(".decision.head_count") != 16 ||
+        float(f.get_f(".attention.layer_norm_epsilon")) != 1.e-5f)
+        throw std::runtime_error("unsupported Clef decision architecture");
+    return m;
+}
+
 ModelConfig load_config(const GGUFFile & f) {
     ModelConfig m;
     if (f.arch() == "qwen35" || f.arch() == "qwen35moe" || f.arch() == "qwen4exp") {   // qwen4exp: QwenConfig::qwen4
@@ -293,8 +380,12 @@ ModelConfig load_config(const GGUFFile & f) {
     } else if (f.arch() == "inkling2" || f.arch() == "inkling2_loop") {
         m.arch = Arch::INKLING;
         m.ink = load_inkling(f);
+    } else if (f.arch() == "flint") {
+        m.arch = Arch::FLINT;
+        m.flint = load_flint(f);
     } else {
-        throw std::runtime_error("config: unsupported architecture " + f.arch());
+        throw std::runtime_error("config: unsupported architecture " + f.arch() +
+                                 (f.arch() == "qwen3" ? " for chat (an embedding or reranker model? give it to --embed / --rerank)" : ""));
     }
     return m;
 }
@@ -320,6 +411,13 @@ std::string ModelConfig::summary() const {
           << "  state per sequence " << c.gdn_state_bytes() / 1e6 << " MB, f16 KV " << c.kv_bytes_per_token(4, 4) / 1024.0 << " KiB/token"
           << ", eps " << c.eps << "\n  attention blocks:";
         for (int i = 0; i < c.n_layer_all; ++i) if (!c.is_recr[i]) o << " " << i;
+    } else if (arch == Arch::FLINT) {
+        const auto & c = flint;
+        o << "flint: " << c.n_layer << " layers (" << c.n_dense_lead << " dense), embd " << c.n_embd << ", vocab " << c.n_vocab << ", ctx " << c.n_ctx_train
+          << "\n  attention: " << c.n_head << " q / " << c.n_head_kv << " kv heads x " << c.head_dim << ", window " << c.n_swa << " (" << c.n_layer - c.n_full()
+          << " layers, RoPE base " << c.rope_base << "), " << c.n_full() << " full layers without RoPE, sinks"
+          << "\n  moe: " << c.n_expert << " experts, top " << c.n_expert_used << " (sigmoid" << (c.weights_norm ? ", renormalised" : "") << ", scale "
+          << c.weights_scale << "), expert ff " << c.expert_ff << ", shared ff " << c.shexp_ff << ", dense ff " << c.n_ff << ", eps " << c.eps;
     } else {
         const auto & c = ink;
         o << c.arch_key << ": " << c.n_block << " blocks, " << c.n_eval << " evaluations (blocks " << c.loop_start << "-" << c.loop_end - 1

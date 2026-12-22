@@ -2,7 +2,8 @@
         Job & job = *slot.job;
         auto & model = *m_;
         slot.mode = 0;
-        slot.mtp_live = false;
+        slot.bl_ok = false;
+        slot.dirty = false;
         slot.mtp_n = 0;
         slot.drafted = 0;
         slot.t1 = start;
@@ -15,6 +16,8 @@
             drafter_->begin(model, int(job.T.size()));
         }
         job.out.n_reused = reused;
+        // The compatibility drafter owns the sole slot.
+        live_[0].n_prompt_cache.store(reused, std::memory_order_relaxed);
         // Match the regular server's cold prefill boundary before sampling.
         const int last = int(job.T.size()) - 1;
         const int chunk = reused ? drafter_->prefill_limit() : last;
@@ -37,6 +40,7 @@
         model.forward_n(job.T.data() + last, 1);
         model.commit(1);
         drafter_->inject(model.n_past());
+        live_[0].n_prompt_processed.store(int(job.T.size()) - reused, std::memory_order_relaxed);
         slot.cur = job.T;
         dflash_first(slot);
         slot.t1 = clk::now();

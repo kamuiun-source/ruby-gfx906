@@ -741,6 +741,46 @@ template <> struct ktab<GGML_TYPE_IQ2_XS> {
 };
 
 
+// IQ1_S (ruby, the ROW form of ggml's vec_dot_iq1_s_q8_1): 50-byte super-block (d, qs[32] low grid index bytes, qh[8]
+// uint16: 4 x 3 high index bits, the scale in bits 12..14, the delta sign in bit 15). Chunk c = 32 weights = qs bytes
+// 4c..4c+3 and qh[c]; each index picks 8 values from iq1s_grid_gpu (nibbles, stored + 1); value = d (2 ls + 1)
+// (grid - 1 +- IQ1S_DELTA), the delta term through the q8_1 block sum (ds.y).
+__shared__ uint32_t g906_iq1s_tab[2048];
+template <> struct kq<GGML_TYPE_IQ1_S> {
+    static constexpr int BS = 50;
+    struct Y { u4v a, b; float d, s; };
+    struct S { float dl, delta; };
+    struct W { uint32_t d, q, qh; };
+    static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) {
+        const block_q8_1 * yc = y + c;
+        v.a = ld16(yc->qs); v.b = ld16(yc->qs + 16); v.d = __low2float(yc->ds); v.s = __high2float(yc->ds);
+    }
+    static __device__ __forceinline__ void prep(const W & w, int, S & s) {
+        s.dl = h2f_lo(w.d) * (float) (((w.qh >> 11) & 0x0Eu) + 1);
+        s.delta = -1.0f + IQ1S_DELTA - (float) (w.qh & 0x8000u) * (2.0f * IQ1S_DELTA / 0x8000);
+    }
+    static __device__ __forceinline__ void dec(const W & w, const S &, int (&g)[8]) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t gr = G906_TAB(g906_iq1s_tab, iq1s_grid_gpu, uint32_t, ((w.q >> (8 * l)) & 255u) | (((w.qh >> (3 * l)) & 7u) << 8));
+            g[2 * l] = (int) (gr & 0x0F0F0F0Fu); g[2 * l + 1] = (int) ((gr >> 4) & 0x0F0F0F0Fu);
+        }
+    }
+    static __device__ __forceinline__ float comb(int ra, int rb, const S & s, const Y & v) { return s.dl * (v.d * (float) (ra + rb) + v.s * s.delta); }
+    static __device__ __forceinline__ float dot(const W & w, const S & s, const Y & v, int) {
+        int g[8];
+        dec(w, s, g);
+        int r = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { r = dot4(g[k], (int) v.a[k], r); r = dot4(g[4 + k], (int) v.b[k], r); }
+        return s.dl * (v.d * (float) r + v.s * s.delta);
+    }
+};
+template <> struct ktab<GGML_TYPE_IQ1_S> {
+    static constexpr int N = G906_IQ_LDS ? 2048 : 0;
+    static __device__ __forceinline__ void fill(int t, int n) { for (int i = t; i < N; i += n) g906_iq1s_tab[i] = iq1s_grid_gpu[i]; }
+};
+
 // Q2_K: 84-byte super-block (scales[16]: low nibble scale, high nibble min of 16 weights; qs[64]; d, dmin). Weight
 // 128n + 32j + l is (qs[32n + l] >> 2j) & 3 with sub-block 8n + 2j + l / 16. Chunk c = 4n + m takes qs bytes 8c..8c+7
 // and all 4 shifts: 4 groups of 8 weights (l = 8m..8m+7) from 4 different q8_1 blocks (4n + j), so a lane loads 8 bytes
@@ -924,6 +964,14 @@ template <> struct kq2<GGML_TYPE_IQ2_XS> {
     static __device__ __forceinline__ void full(const Wr & r, int base, int c, Q::W & w) {
         w.d = __shfl(r.hd, base + 0, 64); w.scw = __shfl(r.hd, base + 1 + (c >> 2), 64); w.q = r.q;
     }
+};
+template <> struct kq2<GGML_TYPE_IQ1_S> {
+    typedef kq<GGML_TYPE_IQ1_S> Q;
+    struct Wr { uint32_t d, q, qh; };
+    static __device__ __forceinline__ void load(const uint8_t * blk, int c, Wr & w) {
+        w.d = ldw<unsigned short>(blk); w.q = ldw<uint32_t>(blk + 2 + 4 * c); w.qh = ldw<unsigned short>(blk + 34 + 2 * c);
+    }
+    static __device__ __forceinline__ void full(const Wr & r, int, int, Q::W & w) { w.d = r.d; w.q = r.q; w.qh = r.qh; }
 };
 template <> struct kq2<GGML_TYPE_Q2_K> {
     typedef kq<GGML_TYPE_Q2_K> Q;
@@ -1275,7 +1323,7 @@ static int pick_r(ggml_type type, bool gate, bool bias, int ncols_x, int nrows_x
         case GGML_TYPE_Q5_K:   return bias || gate ? 2 : 3;
         case GGML_TYPE_Q6_K:   return bias || gate ? 2 : nrows_x >= 65536 ? 8 : 4;
         case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_Q2_K:
-        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ1_S:
             return bias || gate ? 4 : 8;   // isolated kernel benchmark: the LDS grid fill is shared by more rows (x1.17 at K 5120-6144)
         default:               return 2;
     }
@@ -1410,7 +1458,8 @@ __global__ void __launch_bounds__(MAXT) mmvq1p_kernel(const void * vx, const voi
 template <ggml_type T> struct RowOk { static constexpr bool ok =
     T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_IQ4_XS || T == GGML_TYPE_Q6_K || T == GGML_TYPE_IQ4_NL ||
     T == GGML_TYPE_Q3_K || T == GGML_TYPE_IQ3_S || T == GGML_TYPE_Q1_0 || T == GGML_TYPE_Q2_0 || T == GGML_TYPE_IQ2_S ||
-    T == GGML_TYPE_IQ3_XXS || T == GGML_TYPE_IQ2_XXS || T == GGML_TYPE_IQ2_XS || T == GGML_TYPE_Q2_K || T == G9_R4X || T == G9_R4S || T == G9_R42 || T == G9_R42H; };
+    T == GGML_TYPE_IQ3_XXS || T == GGML_TYPE_IQ2_XXS || T == GGML_TYPE_IQ2_XS || T == GGML_TYPE_Q2_K || T == G9_R4X || T == G9_R4S || T == G9_R42 || T == G9_R42H ||
+    T == GGML_TYPE_IQ1_S; };
 
 // fork launch1 (NC columns, R rows a block); false when the row is too long for the activations in registers
 template <ggml_type T, int NC, bool GATE, int R>

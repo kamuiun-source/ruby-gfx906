@@ -196,7 +196,7 @@ int main(int argc, char ** argv) {
     std::unique_ptr<Qwen35> mp;
     try {
         vram_limit_from_env();
-        fit_ctx(fit_qwen(f, mc.qwen, false, false, 0), n_ctx, true, 1, argv[1]);
+        fit_qwen_ctx(f, mc.qwen, false, false, 0, "", n_ctx, true, 1, argv[1]);
         QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = false;
         mp = std::make_unique<Qwen35>(f, mc.qwen, o);
     } catch (const std::exception & e) { fprintf(stderr, "g9-lab: %s\n", e.what()); return 1; }

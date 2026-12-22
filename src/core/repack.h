@@ -35,6 +35,9 @@ struct V4Layout {
     bool    row = false;    // ROW layout: ggml's own row-major bytes (the fork kernels' layout, mv_row.inc)
     size_t  row_bytes = 0;  // ROW: bytes per row
     int     r4 = 0;         // ROW + R4 repack (ruby): from 1 IQ3_XXS, 2 IQ3_S, 3 IQ2_XXS, 4 IQ2_XS, 5 IQ2_S (row4_layout)
+    int     cut = 1;        // row split: N is 1 / cut of the file's rows. Choices that set the order of a sum go by the whole matrix:
+    int64_t Nf() const { return N * cut; }
+    int64_t rgf() const { return n_rg * cut; }
     int64_t nsb() const { return nsb_full + (rem ? 1 : 0); }
     int     words(int64_t sb) const { return sb < nsb_full ? W : W_tail; }
 };

@@ -5,4 +5,11 @@
 !third_party
 !src
 !tools
+!tune
 !docker/entrypoint.sh
+!harness
+harness/dist
+**/__pycache__
+!scripts/ruby.py
+!scripts/ruby_router.py
+!models/manifest.json

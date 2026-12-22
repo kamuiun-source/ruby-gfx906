@@ -31,6 +31,7 @@ void mv_f32(const DevMat & W, int64_t mat, const float * x, int64_t x_stride, fl
 
 // MoE decode: out + z * oz = W[ids[z]] . (y + z * yz q8_1 blocks) for z < nz, one launch; ids on the device (no host
 // sync). v4 quant layouts only: false (nothing run) for ROW or float matrices.
+bool mv_q8_gate8(const DevMat & W, const int * ids, int rows, const void * y, float * out, hipStream_t s);
 bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_t yz, float * out, int64_t oz, hipStream_t s);
 // mv_q8_ids of two matrices of one type and layout (MoE gate and up) in one launch, each with mv_q8_ids's arithmetic:
 // oa + z oz = A[ids[z]] . y_z, ob + z oz = B[ids[z]] . y_z. false (nothing run) otherwise or G9_IDS2=0.
@@ -39,6 +40,13 @@ bool mv_q8_ids2(const DevMat & A, const DevMat & B, const int * ids, int nz, con
 // two one-column matvecs in one launch (blockIdx.z = which): oa = A . ya, ob = B . yb, each with mv_q8's arithmetic.
 // v4 layouts with a fast kernel, A and B of one type and layout only: false (nothing run) otherwise. G9_PAIR=0: off.
 bool mv_q8_pair(const DevMat & A, const void * ya, float * oa, const DevMat & B, const void * yb, float * ob, hipStream_t s);
+// four one-column matvecs in one launch (blockIdx.z the matrix): one quant type, K and row-group shape, N may differ.
+// false (nothing run) otherwise. The same per-row arithmetic as mv_q8_pair.
+// fp32 matvec jobs (same K) for mv_q8_quad to run in its launch: job i owns rows [n0[i], n0[i + 1]) of y[i] = W[i] x[i]
+// nt (0 = 1): columns, x K floats and y N_i floats apart
+struct F32Jobs { const float * W[4]; const float * x[4]; float * y[4]; int n0[5]; int nj; int K; int nt; };
+// nt columns (1..8; y K / 32 blocks and o N floats apart), each column's sums those of nt = 1
+bool mv_q8_quad(const DevMat * const W[4], const void * const y[4], float * const o[4], hipStream_t s, const F32Jobs * f = nullptr, int nt = 1);
 // MoE prefill: n items (expert e, row r0) on the device (int pairs), one launch: out rows r0 .. r0 + nt - 1 (os floats
 // apart) = W[e] . y rows r0 .. (ys q8_1 blocks apart), nt = mv_q8_items_nt(W) columns an item (the same per-column
 // arithmetic as mv_q8). v4 quant layouts only: nt 0 / false (nothing run) for ROW or float matrices.
@@ -58,6 +66,7 @@ bool mv_mmq_items(const DevMat & W, const int * items, int n, const void * y, in
 // default per type and shape comes from g9-mvtest side-by-side numbers (the faster one).
 V4Layout pick_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat);
 bool row_possible(ggml_type t, int64_t K, int64_t n_mat);   // the fork kernel takes this matrix
+int row_kernel_type(const V4Layout & L);   // a ROW matrix's kernel type (R4: ruby pseudo types), else L.type
 
 // out[n] = (up . x)[n] * silu((gate . x)[n]), one token, the fork's fused kernel. false (nothing run) unless both are ROW
 // and of one type and shape. G9_NO_GLU=1 turns it off.
@@ -81,6 +90,7 @@ int tune_load(const std::string & path);   // entries read ("key type value" lin
 std::string tune_dump();
 void tune_record(bool on);   // on: clear, then count the lookups by (key, type, N, K)
 std::string tune_seen();     // "key type/NxK count" lines
+void mv_set_wide(bool on);   // 5 to 8 columns in one launch (mv_wide.inc; G9_MV_WIDE), for A/B
 void mv_force_generic(bool on);   // A/B: the vecdotq baseline for every type (also G9_GENERIC=1)
 
 } // namespace g9

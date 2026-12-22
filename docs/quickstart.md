@@ -35,6 +35,11 @@ docker build -t ruby .
 
 ## 3. Download a model
 
+**Shortcut:** `mkdir -p ~/models && docker run --rm --user $(id -u):$(id -g) -v ~/models:/models ruby pull qwen3.8-27b`
+picks the best file for your cards, downloads it and prints the command for step 4 (`--user` keeps the files yours;
+without `mkdir`, Docker creates `~/models` owned by root); `ruby serve` serves several models from one endpoint. See
+[models.md](models.md). By hand:
+
 Any Qwen3.8-27B GGUF works. Unsloth's UD-IQ3_XXS (11 GB) is the one most numbers in this repo use, it fits a
 16 GB card, and it has the MTP head that makes decoding faster:
 
@@ -51,6 +56,13 @@ curl -L -o ~/models/Qwen3.8-27B-UD-IQ3_XXS.gguf \
 
 Q4_K_M doesn't fit on a 16 GB card. A smaller file such as UD-IQ2_S (8.4 GB) leaves room for about 100K of
 context there.
+
+For Qwen4-35B-A3B, download both parts of the model into `~/models`, and also the MTP head file with Qwen's
+2026-12-07 MTP update (873 MiB): Ruby finds it next to the model and drafts faster with it. Where to get it, and how
+to check or build it: [mtp-head.md](mtp-head.md). Download it from
+[Goldd1/Qwen4-35B-A3B-MTP-GGUF](https://huggingface.co/Goldd1/Qwen4-35B-A3B-MTP-GGUF); `ruby pull qwen4` fetches it for you.
+
+For eight agents on a smaller model, see [Qwen3.5 9B and 4B](../models/qwen3.5/README.md).
 
 ## 4. Run it
 
@@ -94,17 +106,36 @@ Set these with `-e NAME=value` on `docker run`:
 |---|---|---|
 | `MODEL` | (required) | GGUF file name in the mounted `/models` folder |
 | `CTX` | 32768, lowered to fit | Context length |
-| `MTP` | 1 | MTP draft depth (0 = off). 1 is fastest for chat, 2 for code. Files without an MTP head turn it off. |
+| `MTP` | auto | Draft depth. `0` disables it. With `auto`, a matching head file can set the depth. With a built-in head, Qwen4-35B-A3B defaults to 2 and Qwen3.8-27B to 3 (gap 2). Without a head, MTP stays off. [Head files and defaults](mtp-head.md) |
 | `KV` | f16 | `q8_0` halves the KV cache: about twice the context and faster decoding in long chats. Recommended on 16 GB cards and for long chats |
 | `MMPROJ` | none | Vision projector GGUF in `/models` (e.g. `mmproj-Qwen3.8-27B-BF16.gguf`) to accept images |
-| `SLOTS` | 1 | Requests decoded at the same time (`--slots`; Qwen only, up to 4; Inkling support is coming) |
+| `SLOTS` | 1 | Concurrent requests (`--slots`). Qwen4-35B-A3B, Qwen3.5 4B and 9B, Qwen3.8-27B and Inkling 2 Mini were tested with 8 slots. The server can schedule more slots than it decodes in one batch. A reply goes on, with MTP, while another slot reads its prompt; replies written at the same time share the GPU with MTP or in batched steps, whichever is faster. Agent frameworks: give each concurrent agent its own slot, or the agents evict each other's prompt cache and re-prefill it every step. Measure your own mix: [agent benchmark](agent-benchmark.md) |
 | `PORT` | 8080 | Port inside the container |
 | `API_KEY` | none | Require `Authorization: Bearer <key>`. Set one if the port is reachable from other machines. |
 | `ALIAS` | file name | Model name shown on `/v1/models` |
 | `ARGS` | none | Extra `g9-server` arguments |
+| `G9_KV_HOST` | unset | Qwen4-35B-A3B: `1` keeps the KV cache in host RAM, for contexts bigger than VRAM holds (up to 1M; set `CTX` too). RAM needed: [Context and memory](../models/qwen4-35b-a3b/README.md#context-and-memory). Add `--ulimit memlock=-1` to `docker run` |
+
+`GET /metrics` gives Prometheus metrics (token counts and speed, requests running and waiting, context, VRAM),
+with llama-server's metric names, so dashboards made for llama.cpp work. With `API_KEY` set it needs the key.
 
 To make it reachable from other machines on your network, publish `-p 8080:8080` instead of
 `-p 127.0.0.1:8080:8080`, and set `API_KEY`.
+
+## Upgrading
+
+```bash
+docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
+```
+
+If your command uses the local name `ruby`, repeat `docker tag ghcr.io/g0ldd1/ruby-gfx906:latest ruby` first.
+Recreate the container with the same settings. Each release is also tagged by number
+(`ghcr.io/g0ldd1/ruby-gfx906:2.2.0`). Pin `ghcr.io/g0ldd1/ruby-gfx906:2.1.3` to go back. From a clone: `git pull`, then `docker build -t ruby .`
+again. Models and settings stay as they are. Since 2.1.2, `--kv-host` / `G9_KV_HOST=1` and `G9_PLE_LOCK=1` need
+`--ulimit memlock=-1` on `docker run`.
+
+If you used `ruby pull qwen4` with 2.0.x, run it again once: it downloads only the new MTP head (0.9 GB) and updates the
+entry in `ruby-models.json`, so `ruby serve` drafts with it. Files already there are not downloaded again.
 
 ## Troubleshooting
 

@@ -1,5 +1,6 @@
 #include "model.h"
 #include "repack.h"
+#include "gemm.h"
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
@@ -8,23 +9,50 @@ namespace g9 {
 
 static size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
 
+V4Layout weight_layout(const TensorInfo & t) {
+    V4Layout L = pick_layout(t.type, t.ne[0], t.ne[1], t.ne[2] * t.ne[3]);
+    // GDN alpha / beta: raw bf16 / fp32 rows for the fused k_gdn_head (qwen35.hip; gdn_ab_raw in repack.h)
+    const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3]);
+    if (raw != GGML_TYPE_COUNT) L = row_layout(raw, t.ne[0], t.ne[1], 1);
+    return L;
+}
+
 void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo &)> & is_mat,
-                   const std::function<bool(const TensorInfo &)> & skip, bool verbose) {
+                   const std::function<bool(const TensorInfo &)> & skip, bool verbose,
+                   const std::function<TensorSlice(const TensorInfo &)> & slice, int part) {
     auto t0 = std::chrono::steady_clock::now();
-    struct Item { const TensorInfo * t; bool mat; V4Layout L; size_t off, bytes; bool deq = false; };
+    struct Item { const TensorInfo * t; bool mat; V4Layout L; size_t off, bytes; bool deq = false; TensorSlice cut; TensorInfo sh; };
     std::vector<Item> items;
     size_t total = 0, stage = 0;
     for (auto & t : f.tensors()) {
         if (skip(t)) continue;
         Item it{&t, is_mat(t), {}, 0, 0};
+        it.sh = t;
+        if (slice) it.cut = slice(t);
+        if (it.cut.dim >= 0) {
+            const int d = it.cut.dim;
+            const int64_t C = it.cut.chunk, blk = ggml_blck_size(t.type);
+            if (d > 1 || C < 2 || C % 2 || t.ne[d] % C || (d == 0 && (C / 2) % blk))
+                throw std::runtime_error("weights: cannot halve " + t.name);
+            it.sh.ne[d] = t.ne[d] / 2;
+        }
+        {
+        const TensorInfo & t = it.sh;
         if (it.mat) {
-            it.L = pick_layout(t.type, t.ne[0], t.ne[1], t.ne[2] * t.ne[3]);
-            // GDN alpha / beta: raw bf16 / fp32 rows for the fused k_gdn_head (qwen35.hip; gdn_ab_raw in repack.h)
+            it.L = weight_layout(t);
+            if (it.cut.dim == 1 && it.cut.full && t.ne[1] > 64) {   // the layout goes by the row count: the whole matrix's
+                const V4Layout F = weight_layout(*it.t);
+                const int64_t nm = t.ne[2] * t.ne[3];
+                it.L = F.r4 ? row4_layout(t.type, t.ne[0], t.ne[1], nm) : F.row ? row_layout(t.type, t.ne[0], t.ne[1], nm) : v4_layout(t.type, t.ne[0], t.ne[1], nm);
+            }
+            if (it.cut.dim == 1 && it.cut.same) it.L.cut = 2;
+            // fp32 rows of a GDN alpha / beta of another type (Q4_K, ...): dequantised by ggml at load (gdn_ab_raw)
             const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3]);
-            if (raw != GGML_TYPE_COUNT) { it.L = row_layout(raw, t.ne[0], t.ne[1], 1); it.deq = raw != t.type; }
+            it.deq = raw != GGML_TYPE_COUNT && raw != t.type;
             it.bytes = it.L.bytes;
         } else {
             it.bytes = (size_t) t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3] * 4;
+        }
         }
         it.off = total;
         total += align256(it.bytes) + 256;   // slack: kernels may read a full superblock past a partial one
@@ -35,18 +63,40 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
     void * host = nullptr;
     G9_CK(hipHostMalloc(&host, stage));
     uint8_t * h = (uint8_t *) host;
+    std::vector<uint8_t> cutbuf;
     for (auto & it : items) {
-        const TensorInfo & t = *it.t;
+        const TensorInfo & t = it.sh;
+        const uint8_t * src = f.data(*it.t);
+        if (it.cut.dim >= 0) {   // the kept half, in the file's own type
+            const TensorInfo & full = *it.t;
+            const size_t rb = ggml_row_size(full.type, full.ne[0]), orb = ggml_row_size(t.type, t.ne[0]);
+            const int64_t nmat = full.ne[2] * full.ne[3], half = it.cut.chunk / 2;
+            cutbuf.resize(orb * (size_t) (t.ne[1] * nmat));
+            uint8_t * o = cutbuf.data();
+            for (int64_t m = 0; m < nmat; ++m) {
+                const uint8_t * mp = src + (size_t) (m * full.ne[1]) * rb;
+                if (it.cut.dim == 1) {
+                    for (int64_t c0 = 0; c0 < full.ne[1]; c0 += it.cut.chunk, o += (size_t) half * rb)
+                        memcpy(o, mp + (size_t) (c0 + part * half) * rb, (size_t) half * rb);
+                } else {
+                    const size_t hb = ggml_row_size(full.type, half);
+                    for (int64_t r = 0; r < full.ne[1]; ++r)
+                        for (int64_t c0 = 0; c0 < full.ne[0]; c0 += it.cut.chunk, o += hb)
+                            memcpy(o, mp + (size_t) r * rb + ggml_row_size(full.type, c0 + part * half), hb);
+                }
+            }
+            src = cutbuf.data();
+        }
         if (it.mat) {
-            if (it.deq) ggml_get_type_traits(t.type)->to_float(f.data(t), (float *) h, t.ne[0] * t.ne[1]);
-            else v4_pack(it.L, f.data(t), h);
+            if (it.deq) ggml_get_type_traits(t.type)->to_float(src, (float *) h, t.ne[0] * t.ne[1]);
+            else v4_pack(it.L, src, h);
         } else {
             const int64_t n = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
-            if (t.type == GGML_TYPE_F32) memcpy(h, f.data(t), n * 4);
+            if (t.type == GGML_TYPE_F32) memcpy(h, src, n * 4);
             else {
                 const auto * tr = ggml_get_type_traits(t.type);
                 if (!tr->to_float) throw std::runtime_error("weights: cannot convert " + t.name);
-                tr->to_float(f.data(t), (float *) h, n);
+                tr->to_float(src, (float *) h, n);
             }
         }
         uint8_t * d = arena_.as<uint8_t>() + it.off;
@@ -92,6 +142,17 @@ const float * Weights::vec(const std::string & n) const {
     const float * v = find_vec(n);
     if (!v) throw std::runtime_error("weights: missing array " + n);
     return v;
+}
+
+std::string matrix_kernel_gap(const TensorInfo & t) {
+    const int64_t n_mat = t.ne[2] * t.ne[3];
+    const std::string ty = ggml_type_name(t.type);
+    if (!v4_supported(t.type)) return "no kernel for " + ty + " matrices";
+    if (n_mat > 1) return ggml_blck_size(t.type) > 1 ? "" : "no grouped expert kernel for " + ty + " experts";
+    if (t.name == "output.weight" || t.name == "token_embd.weight") return "";
+    if (gdn_ab_raw(t.type, t.name, t.ne[1], n_mat) != GGML_TYPE_COUNT) return "";
+    if (t.type == GGML_TYPE_Q8_0 && t.ne[1] <= 64) return "";   // pick_layout: raw rows for the fused GDN kernel
+    return dq_supported(t.type) ? "" : "decode only: the prefill has no kernel for " + ty + " matrices";
 }
 
 void embed_row(const GGUFFile & f, const TensorInfo & emb, int64_t token, float * out) {

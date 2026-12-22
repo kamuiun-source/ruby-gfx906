@@ -6,6 +6,9 @@ contact_links:
   - name: FAQ
     url: https://github.com/G0ldd1/ruby-gfx906/blob/main/docs/faq.md
     about: Which file to download, other GPUs, several GPUs, RAM offload, fine-tunes, apps.
+  - name: Model request
+    url: https://github.com/G0ldd1/ruby-gfx906/discussions/new?category=ideas
+    about: Ask for a model or quant type in Discussions (Ideas). Give the Hugging Face link, the quant and why.
   - name: Questions and results from your card
     url: https://github.com/G0ldd1/ruby-gfx906/discussions
     about: Setup help, questions, and speeds from your own card go in Discussions.

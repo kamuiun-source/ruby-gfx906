@@ -1,5 +1,7 @@
 # Enpitsu-JA の思考境界と温度あり DFlash2
 
+上流取り込み後はテンプレートの区切りを使うため `G9_QWEN4_TRACE_THINK` は廃止。以下は[取り込み前](ruby-upstream-9761cca.md)の記録。
+
 2026-12-22、Ruby b3ed436 上の作業ツリー。共通 build/ で `bash scripts/build.sh g9-server`。従来の Enpitsu-JA 起動設定、Vision と外部 PLE を使用。新規ビルドオプションなし。
 
 ## 起動と切り替え

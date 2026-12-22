@@ -4,9 +4,13 @@ void Qwen35::q4_record_pool_positions(int pbase, int nt) {
     const int first = (pbase + pool - 1) / pool;
     const int count = (pbase + nt + pool - 1) / pool - first;
     if (count > 0)
-        k_q4_pool_positions<<<(count + 63) / 64, 64, 0, st_>>>(
-            q4_pool_pos_.as<int4>(), first, count, pool, pbase, pos_off_,
-            reinterpret_cast<const int4 *>(img_pos_));
+        for (int side = 0; side < (split_ ? 2 : 1); ++side) {   // layer split: both cards' tables (img_pos_ follows the card)
+            if (side) swap_side();
+            k_q4_pool_positions<<<(count + 63) / 64, 64, 0, st_>>>(
+                q4_pool_pos_.as<int4>(), first, count, pool, pbase, pos_off_,
+                reinterpret_cast<const int4 *>(img_pos_));
+            if (side) swap_side();
+        }
 }
 
 const float * Qwen35::q4_prefill_image(const float * embd, int nx, int ny, bool mtp_pairs) {
@@ -20,9 +24,12 @@ const float * Qwen35::q4_prefill_image(const float * embd, int nx, int ny, bool 
     const int p = n_past_ + pos_off_;
     std::vector<int4> positions(n);
     for (int i = 0; i < n; ++i) positions[i] = make_int4(p, p + i / nx, p + i % nx, 0);
-    if (!posb_.p) posb_.alloc((size_t) std::max(NMAX, pm_) * sizeof(int4));
     if (idx_on_ && !q4_pool_pos_.p) {
-        q4_pool_pos_.alloc((size_t) ((o_.n_ctx + c_.idx_pool - 1) / c_.idx_pool) * sizeof(int4));
+        for (int side = 0; side < (split_ ? 2 : 1); ++side) {
+            if (side) swap_side();
+            q4_pool_pos_.alloc((size_t) ((o_.n_ctx + c_.idx_pool - 1) / c_.idx_pool) * sizeof(int4));
+            if (side) swap_side();
+        }
         q4_record_pool_positions(0, n_past_);   // Position of every pool that began in the text prefix.
     }
 
@@ -32,15 +39,16 @@ const float * Qwen35::q4_prefill_image(const float * embd, int nx, int ny, bool 
         for (int i = 0; i < chunks; ++i) {
             const int left = chunks - i, nt = (n - start + left - 1) / left;
             const float * rows = embd + (size_t) start * E;
+            go_far();   // layer split: the first layers' card (no-op on one card)
             if (pm_ > 0) gemm_->begin();
-            G9_CK(hipMemcpyAsync(posb_.p, positions.data() + start, (size_t) nt * sizeof(int4), hipMemcpyHostToDevice, st_));
-            img_pos_ = posb_.as<int>();
+            set_img_pos(positions.data() + start, (size_t) nt * sizeof(int4));
             q4_embed(rows, nt);
             if (c_.ple_layer >= 0) ple_prep(nullptr, nt);
             q4_body(nt, base, n_past_, pm_ > 0 ? 2 : 0);
             if (c_.ple_layer >= 0) ple_commit(nullptr, nt);
-            if (i + 1 == chunks)
-                q4_output(xn_.as<float>() + (size_t) (nt - 1) * E, logits_.as<float>());
+            if (clef_dst_) clef_append(nt);
+            else if (i + 1 == chunks)
+                mv(q4_lm(f_), xn_.as<float>() + (size_t) (nt - 1) * E, E, logits_.as<float>(), 1);
             if (use_mtp) {
                 const size_t row_bytes = (size_t) HW * sizeof(float);
                 G9_CK(hipMemcpyAsync(hcat_.p, hpend_.p, row_bytes, hipMemcpyDeviceToDevice, st_));

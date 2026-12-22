@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 250" width="960" height="250" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<title>Ruby 2.0 on two GPUs: layer split, prefill 1574 to 2320 tok/s, eight chats 276 to 423 tok/s, two 16 GB cards supported</title>
+<rect x="0.5" y="0.5" width="959" height="249" rx="8" fill="#FCFCFB" stroke="#E1E0D9"/>
+<rect x="0" y="0" width="6" height="250" rx="3" fill="#D4143F"/>
+<text x="28" y="38" font-size="12" font-weight="600" letter-spacing="1.2" fill="#D4143F">NEW IN RUBY 2.0</text>
+<text x="28" y="70" font-size="28" font-weight="700" fill="#0B0B0B">Two GPUs, one model</text>
+<text x="932" y="38" font-size="13" text-anchor="end" fill="#52514E">two MI50 32 GB · one card vs two, same session</text>
+<rect x="28" y="92" width="164" height="118" rx="6" fill="#F4F3EF" stroke="#E1E0D9"/>
+<text x="42" y="116" font-size="13" font-weight="600" fill="#52514E">MI50 · card 1</text>
+<rect x="42.0" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="54.6" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="67.2" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="79.8" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="92.4" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="105.0" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="117.6" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="130.2" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="142.8" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="155.4" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="168.0" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="42.0" y="152" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="54.6" y="152" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="67.2" y="152" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="79.8" y="152" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="92.4" y="152" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="105.0" y="152" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="117.6" y="152" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="130.2" y="152" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="142.8" y="152" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="155.4" y="152" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="168.0" y="152" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<text x="42" y="196" font-size="12" fill="#898781">layers 0–21</text>
+<rect x="210" y="92" width="164" height="118" rx="6" fill="#F4F3EF" stroke="#E1E0D9"/>
+<text x="224" y="116" font-size="13" font-weight="600" fill="#52514E">MI50 · card 0</text>
+<rect x="224.0" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="236.6" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="249.2" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="261.8" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="274.4" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="287.0" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="299.6" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="312.2" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="324.8" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="337.4" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="350.0" y="130" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="224.0" y="152" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="236.6" y="152" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="249.2" y="152" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="261.8" y="152" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="274.4" y="152" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="287.0" y="152" width="9.5" height="16" rx="2" fill="#D4143F" opacity="0.55"/>
+<rect x="299.6" y="152" width="9.5" height="16" rx="2" fill="#D4143F" opacity="1.0"/>
+<text x="224" y="196" font-size="12" fill="#898781">layers 22–39 + head</text>
+<path d="M193 151 h12" stroke="#52514E" stroke-width="2"/>
+<path d="M200 146 l6 5 l-6 5" fill="none" stroke="#52514E" stroke-width="2"/>
+<rect x="388" y="92" width="172" height="118" rx="6" fill="#F4F3EF"/>
+<text x="406" y="120" font-size="13" font-weight="600" fill="#52514E">Prefill 4K</text>
+<text x="406" y="164" fill="#0B0B0B"><tspan font-size="40" font-weight="700">2320</tspan><tspan font-size="15" font-weight="600" fill="#52514E" dx="6">tok/s</tspan></text>
+<text x="406" y="192" font-size="12" fill="#898781">one card 1574</text>
+<text x="544" y="120" font-size="13" font-weight="700" text-anchor="end" fill="#1A7F4B">1.5×</text>
+<rect x="570" y="92" width="172" height="118" rx="6" fill="#F4F3EF"/>
+<text x="588" y="120" font-size="13" font-weight="600" fill="#52514E">One chat, Qwen4</text>
+<text x="588" y="164" fill="#0B0B0B"><tspan font-size="40" font-weight="700">144</tspan><tspan font-size="15" font-weight="600" fill="#52514E" dx="6">tok/s</tspan></text>
+<text x="588" y="192" font-size="12" fill="#898781">one card 152</text>
+<rect x="752" y="92" width="172" height="118" rx="6" fill="#F4F3EF"/>
+<text x="770" y="120" font-size="13" font-weight="600" fill="#52514E">One chat, 27B</text>
+<text x="770" y="164" fill="#0B0B0B"><tspan font-size="40" font-weight="700">75</tspan><tspan font-size="15" font-weight="600" fill="#52514E" dx="6">tok/s</tspan></text>
+<text x="770" y="192" font-size="12" fill="#898781">one card 56</text>
+<text x="908" y="120" font-size="13" font-weight="700" text-anchor="end" fill="#1A7F4B">1.34×</text>
+<text x="28" y="234" font-size="13" fill="#52514E">Qwen4: layer split (G9_SPLIT=1,0), replies identical to one card, works on two 16 GB cards · 27B: tensor split (G9_TSPLIT=0,1), opt-in</text>
+</svg>

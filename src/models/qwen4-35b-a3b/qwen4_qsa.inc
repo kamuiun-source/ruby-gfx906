@@ -303,6 +303,8 @@ __global__ void __launch_bounds__(256) k_attn_sel(const float * __restrict__ q, 
     if (t < G) { pm[(r0 + t) * 2] = ml[t][0]; pm[(r0 + t) * 2 + 1] = ml[t][1]; }
 }
 
+#include "qwen4_qsread.inc"
+
 // host KV: the selected blocks below hcb of nq queries (one block of 1024 threads). Each distinct block once (need[id]
 // = step marks it): a hit stamps its slot with step; a miss goes to the miss list. More distinct blocks than slots:
 // st[3] = 1, nothing changed (the caller splits the queries). Then a slot for every miss: candidates from st[0] on,
@@ -385,6 +387,13 @@ int Qwen35::qsa_half(const QwenOptions & o) {
 int Qwen35::qsa_slots() { static const int s = getenv("G9_KV_SLOTS") ? std::max(4096, atoi(getenv("G9_KV_SLOTS"))) : 8192; return s; }
 int Qwen35::qsa_group() { static const int g = getenv("G9_QSA_QG") ? std::max((int) NMAX, atoi(getenv("G9_QSA_QG"))) : 64; return g; }
 
+// G9_QSA_RD: queries a launch of the prompt attention without partials (qwen4_qsread.inc); 0: k_attn_sel + k_attn_combine.
+// 0 with a q8_0 KV; host KV keeps groups of QG (its cache slots are planned a group)
+int Qwen35::qsa_read_group() const {
+    static const int g = getenv("G9_QSA_RD") ? std::max(0, atoi(getenv("G9_QSA_RD"))) : 512;
+    return kvq8_ || g == 0 ? 0 : kvh_ ? qsa_group() : std::max(g, qsa_group());
+}
+
 // rows of an attention layer's K / V buffers: n_ctx, or (host KV) the ring and the cache slots
 size_t Qwen35::qsa_kv_rows(const QwenConfig & c, const QwenOptions & o) {
     if (!(c.qwen4 && c.idx_pool > 0 && (o.kv_host || qsa_kv_host_env()))) return (size_t) o.n_ctx;
@@ -409,8 +418,9 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
     const size_t nblk = (size_t) o.n_ctx / P + 1;
     for (int il = 0; il < nl; ++il)
         if (kv_k_[il].n) {
-            ik_[il].alloc((size_t) qsa_W_ * DI * 2);    // raw keys: a ring of qsa_W_ rows (n_ctx without host KV)
-            ip_[il].alloc(nblk * DI * 2);
+            DevScope ds(owner(il));
+            ik_[il].alloc((size_t) (o.reader ? 1 : qsa_W_) * DI * 2);    // raw keys: a ring of qsa_W_ rows (n_ctx without host KV)
+            ip_[il].alloc((o.reader ? 1 : nblk) * DI * 2);
         }
     if (!qsa_on_) return;
     if (c.idx_heads != 4 || DI != 128 || c.n_head / c.n_head_kv != 8 || c.head_dim != 256 || P != 4)
@@ -421,11 +431,111 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
     qir_.alloc(NB * c.idx_heads * DI * 4);
     qiq_.alloc(NB * c.idx_heads * DI * 4);
     qsc_.alloc((size_t) QG * qsa_ldsc_ * 4);
-    qsel_.alloc((size_t) QG * qsa_ldsel_ * 4);
-    qpart_.alloc((size_t) QSA_NCH * QG * c.n_head * (c.head_dim + 2) * 4);
+    const int AG = qsa_read_group();
+    qsel_.alloc((size_t) std::max(QG, AG) * qsa_ldsel_ * 4);
+    qpart_.alloc(std::max((size_t) QSA_NCH * QG * c.n_head * (c.head_dim + 2) * 4, (size_t) AG * c.n_head * QS_ROW * 4));
     if (!kvh_) return;
-    const size_t rowb = (size_t) c.n_head_kv * kv_rb_;
     const auto t0 = std::chrono::steady_clock::now();
+    const size_t host = kvh_alloc(o.reader ? 1 : o.n_ctx);
+    kneed_.alloc(nblk * 4);
+    kst_.alloc(16 * 4);
+    kmiss_.alloc((size_t) 2 * QG * qsa_kb_ * 4);
+    G9_CK(hipHostMalloc((void **) &kflag_, 16 * 4, hipHostMallocDefault));
+    if (!split_) kvh_reset();   // layer split: reset() does it once both cards' streams and scratch exist
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (!o.reader) fprintf(stderr, "qwen4: host KV: %.1f GB host RAM a slot (%d ctx), VRAM ring %d rows + %d cached blocks a layer (%.2f s)\n",
+            host / 1e9, o.n_ctx, qsa_W_, qsa_S_, s);
+}
+
+// Pages of this process pinned for good, as buffers registered with one io_uring (no I/O is done with it): Linux skips
+// pinned pages when it compacts memory, so the driver has no reason to stop the GPU. mlock does not do that: it only keeps
+// pages from being swapped. Counts against the memlock limit. G9_KV_HOST_PIN=0: off.
+struct PagePins {
+    static constexpr unsigned NR = 16384;          // the most buffers a ring takes
+    static constexpr size_t MAX = (size_t) 1 << 30;   // the largest buffer
+    int fd = -1, err = 0;
+    unsigned next = 0;
+    std::mutex mu;
+    PagePins() {
+        if (getenv("G9_KV_HOST_PIN") && atoi(getenv("G9_KV_HOST_PIN")) == 0) return;
+        io_uring_params q = {};
+        fd = (int) syscall(SYS_io_uring_setup, 4, &q);
+        if (fd < 0) { err = errno; return; }
+        io_uring_rsrc_register g = {};
+        g.nr = NR; g.flags = IORING_RSRC_REGISTER_SPARSE;
+        if (syscall(SYS_io_uring_register, fd, IORING_REGISTER_BUFFERS2, &g, (unsigned) sizeof g) < 0) { err = errno; ::close(fd); fd = -1; }
+    }
+    ~PagePins() { if (fd >= 0) ::close(fd); }
+    // the first buffer number for [p, p + n), or -1: not pinned (err says why)
+    int pin(void * p, size_t n) {
+        std::lock_guard<std::mutex> lk(mu);
+        const unsigned k = (unsigned) ((n + MAX - 1) / MAX), at = next;
+        if (fd < 0 || next + k > NR) return -1;
+        for (unsigned i = 0; i < k; ++i) {
+            iovec v = {(uint8_t *) p + (size_t) i * MAX, std::min(MAX, n - (size_t) i * MAX)};
+            if (!set(at + i, v)) { err = errno; drop(at, i); return -1; }
+        }
+        next += k;
+        return (int) at;
+    }
+    void unpin(int at, size_t n) { std::lock_guard<std::mutex> lk(mu); drop((unsigned) at, (unsigned) ((n + MAX - 1) / MAX)); }
+private:
+    bool set(unsigned i, const iovec & v) {
+        io_uring_rsrc_update2 u = {};
+        u.offset = i; u.data = (uint64_t) (uintptr_t) &v; u.nr = 1;
+        return syscall(SYS_io_uring_register, fd, IORING_REGISTER_BUFFERS_UPDATE, &u, (unsigned) sizeof u) == 1;
+    }
+    void drop(unsigned at, unsigned k) { const iovec none = {nullptr, 0}; for (unsigned i = 0; i < k; ++i) (void) set(at + i, none); }
+};
+static PagePins & page_pins() { static PagePins p; return p; }
+
+// Host KV blocks: pinned driver memory while the pool for it has room, else pages of this process that the GPU may read,
+// pinned when the system allows it (PagePins), else movable: Linux can move those, which stops the GPU for a moment.
+struct KvhBlock { size_t n; int pin; };
+static std::unordered_map<void *, KvhBlock> kvh_own_;   // the blocks outside the pool
+static size_t kvh_mov_b_ = 0, kvh_pin_b_ = 0;           // of them: movable, pinned
+static void * kvh_block(size_t n, bool both) {
+    void * p = nullptr;
+    const long long room = g9_pinned_room();
+    static const bool force = getenv("G9_KV_HOST_MOVABLE") && atoi(getenv("G9_KV_HOST_MOVABLE"));
+    if (!force && (room < 0 || room >= (long long) n + G9_PINNED_SPARE) &&
+        hipHostMalloc(&p, n, both ? hipHostMallocPortable | hipHostMallocMapped : hipHostMallocDefault) == hipSuccess) return p;
+    p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return nullptr;
+    const int pin = page_pins().pin(p, n);
+    if (hipHostRegister(p, n, hipHostRegisterMapped | (both ? hipHostRegisterPortable : 0)) != hipSuccess) {
+        if (pin >= 0) page_pins().unpin(pin, n);
+        munmap(p, n);
+        return nullptr;
+    }
+    kvh_own_[p] = {n, pin}; (pin >= 0 ? kvh_pin_b_ : kvh_mov_b_) += n;
+    return p;
+}
+static void kvh_report() {   // once all slots have their rows
+    if (kvh_pin_b_) fprintf(stderr, "qwen4: host KV: %.1f GB of it is outside the pool of pinned memory (half of the RAM, all cards and programs), pinned by the server itself\n", kvh_pin_b_ / 1e9);
+    if (!kvh_mov_b_) return;
+    const int e = page_pins().err;
+    fprintf(stderr, "qwen4: host KV: %.1f GB of it is movable memory: the pool of pinned memory (half of the RAM, all cards and programs) is nearly full. "
+        "Linux can move those pages, which pauses replies, at times for seconds. %s; a smaller --ctx or fewer slots fit the pool\n", kvh_mov_b_ / 1e9,
+        e == ENOMEM ? "Start the container with --ulimit memlock=-1 and the server pins them itself"
+        : e == EPERM || e == ENOSYS ? "The server could not pin them itself: io_uring is blocked here (--security-opt seccomp=unconfined, sysctl kernel.io_uring_disabled=0)"
+        : "The server could not pin them itself");
+}
+static void kvh_free(void * p) {
+    auto it = kvh_own_.find(p);
+    if (it == kvh_own_.end()) { (void) hipHostFree(p); return; }
+    const KvhBlock b = it->second;
+    (void) hipHostUnregister(p);
+    if (b.pin >= 0) page_pins().unpin(b.pin, b.n);
+    munmap(p, b.n);
+    (b.pin >= 0 ? kvh_pin_b_ : kvh_mov_b_) -= b.n;
+    kvh_own_.erase(it);
+}
+
+size_t Qwen35::kvh_alloc(int n_ctx) {
+    const QwenConfig & c = c_;
+    const int nl = (int) kv_k_.size(), P = c.idx_pool, DI = c.idx_dim;
+    const size_t nblk = (size_t) n_ctx / P + 1, rowb = (size_t) c.n_head_kv * kv_rb_;
     hk_.assign(nl, nullptr); hv_.assign(nl, nullptr); hik_.assign(nl, nullptr);
     hkd_.assign(nl, nullptr); hvd_.assign(nl, nullptr);
     kmap_.resize(nl); krev_.resize(nl); kstamp_.resize(nl);
@@ -433,31 +543,39 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
     for (int il = 0; il < nl; ++il) {
         if (!kv_k_[il].n) continue;
         auto hal = [&](size_t n) {
-            void * p = nullptr;
-            G9_CK(hipHostMalloc(&p, n, hipHostMallocDefault));
+            void * p = kvh_block(n, split_);   // split: both cards read it
+            if (!p) throw std::runtime_error("qwen4: host KV: no host memory left for the GPU after " + std::to_string(host >> 20) + " MB: a smaller --ctx");
             host += n;
             return (uint8_t *) p;
         };
-        hk_[il] = hal((size_t) o.n_ctx * rowb); hv_[il] = hal((size_t) o.n_ctx * rowb); hik_[il] = hal((size_t) o.n_ctx * DI * 2);
+        hk_[il] = hal((size_t) n_ctx * rowb); hv_[il] = hal((size_t) n_ctx * rowb); hik_[il] = hal((size_t) n_ctx * DI * 2);
+        DevScope ds(owner(il));   // layer split: the layer's tables on its card
         void * d = nullptr;
         G9_CK(hipHostGetDevicePointer(&d, hk_[il], 0)); hkd_[il] = (uint8_t *) d;
         G9_CK(hipHostGetDevicePointer(&d, hv_[il], 0)); hvd_[il] = (uint8_t *) d;
         kmap_[il].alloc(nblk * 4); krev_[il].alloc((size_t) qsa_S_ * 4); kstamp_[il].alloc((size_t) qsa_S_ * 4);
+        G9_CK(hipMemset(kmap_[il].p, 0xff, kmap_[il].n));
+        G9_CK(hipMemset(krev_[il].p, 0xff, krev_[il].n));
+        G9_CK(hipMemset(kstamp_[il].p, 0xff, kstamp_[il].n));
     }
-    kneed_.alloc(nblk * 4);
-    kst_.alloc(16 * 4);
-    kmiss_.alloc((size_t) 2 * QG * qsa_kb_ * 4);
-    G9_CK(hipHostMalloc((void **) &kflag_, 16 * 4, hipHostMallocDefault));
-    kvh_reset();
-    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "qwen4: host KV: %.1f GB pinned host RAM (%d ctx), VRAM ring %d rows + %d cached blocks a layer (%.2f s)\n",
-            host / 1e9, o.n_ctx, qsa_W_, qsa_S_, s);
+    return host;
+}
+
+void Qwen35::kvh_swap(SlotState & S) {
+    std::swap(hk_, S.hk); std::swap(hv_, S.hv); std::swap(hik_, S.hik); std::swap(hkd_, S.hkd); std::swap(hvd_, S.hvd);
+    std::swap(kmap_, S.kmap); std::swap(krev_, S.krev); std::swap(kstamp_, S.kstamp); std::swap(hc_, S.hc);
 }
 
 void Qwen35::qsa_free() {
-    for (auto * p : hk_) if (p) (void) hipHostFree(p);
-    for (auto * p : hv_) if (p) (void) hipHostFree(p);
-    for (auto * p : hik_) if (p) (void) hipHostFree(p);
+    for (auto & S : park_) {   // the parked slots' host rows
+        for (auto * p : S.hk) if (p) kvh_free(p);
+        for (auto * p : S.hv) if (p) kvh_free(p);
+        for (auto * p : S.hik) if (p) kvh_free(p);
+        S.hk.clear(); S.hv.clear(); S.hik.clear();
+    }
+    for (auto * p : hk_) if (p) kvh_free(p);
+    for (auto * p : hv_) if (p) kvh_free(p);
+    for (auto * p : hik_) if (p) kvh_free(p);
     if (kflag_) (void) hipHostFree(kflag_);
     hk_.clear(); hv_.clear(); hik_.clear(); kflag_ = nullptr;
 }
@@ -467,13 +585,17 @@ void Qwen35::kvh_reset() {
     hc_ = 0;
     for (size_t il = 0; il < kmap_.size(); ++il) {
         if (!kmap_[il].p) continue;
-        G9_CK(hipMemsetAsync(kmap_[il].p, 0xff, kmap_[il].n, st_));
-        G9_CK(hipMemsetAsync(krev_[il].p, 0xff, krev_[il].n, st_));
-        G9_CK(hipMemsetAsync(kstamp_[il].p, 0xff, kstamp_[il].n, st_));
+        hipStream_t s = lst((int) il);
+        G9_CK(hipMemsetAsync(kmap_[il].p, 0xff, kmap_[il].n, s));
+        G9_CK(hipMemsetAsync(krev_[il].p, 0xff, krev_[il].n, s));
+        G9_CK(hipMemsetAsync(kstamp_[il].p, 0xff, kstamp_[il].n, s));
     }
-    G9_CK(hipMemsetAsync(kneed_.p, 0xff, kneed_.n, st_));
-    G9_CK(hipMemsetAsync(kst_.p, 0, kst_.n, st_));
-    kstep_ = 0;
+    for (int side = 0; side < (split_ ? 2 : 1); ++side) {   // the scratch: each card's copy
+        if (side) swap_side();
+        G9_CK(hipMemsetAsync(kneed_.p, 0xff, kneed_.n, st_));
+        G9_CK(hipMemsetAsync(kst_.p, 0, kst_.n, st_));
+        if (side) swap_side();
+    }
 }
 
 // host KV: copy the ring rows [hc_, hc_ + H) of every attention layer to host RAM once no pass rewrites them
@@ -484,9 +606,10 @@ void Qwen35::kvh_flush() {
         const size_t r = (size_t) (hc_ % qsa_W_);
         for (size_t il = 0; il < kv_k_.size(); ++il) {
             if (!hk_[il]) continue;
-            G9_CK(hipMemcpyAsync(hk_[il] + (size_t) hc_ * rowb, (uint8_t *) kv_k_[il].p + r * rowb, (size_t) qsa_H_ * rowb, hipMemcpyDeviceToHost, st_));
-            G9_CK(hipMemcpyAsync(hv_[il] + (size_t) hc_ * rowb, (uint8_t *) kv_v_[il].p + r * rowb, (size_t) qsa_H_ * rowb, hipMemcpyDeviceToHost, st_));
-            G9_CK(hipMemcpyAsync(hik_[il] + (size_t) hc_ * ib, (uint8_t *) ik_[il].p + r * ib, (size_t) qsa_H_ * ib, hipMemcpyDeviceToHost, st_));
+            hipStream_t s = lst((int) il);
+            G9_CK(hipMemcpyAsync(hk_[il] + (size_t) hc_ * rowb, (uint8_t *) kv_k_[il].p + r * rowb, (size_t) qsa_H_ * rowb, hipMemcpyDeviceToHost, s));
+            G9_CK(hipMemcpyAsync(hv_[il] + (size_t) hc_ * rowb, (uint8_t *) kv_v_[il].p + r * rowb, (size_t) qsa_H_ * rowb, hipMemcpyDeviceToHost, s));
+            G9_CK(hipMemcpyAsync(hik_[il] + (size_t) hc_ * ib, (uint8_t *) ik_[il].p + r * ib, (size_t) qsa_H_ * ib, hipMemcpyDeviceToHost, s));
         }
         hc_ += qsa_H_;
     }
@@ -494,6 +617,8 @@ void Qwen35::kvh_flush() {
 
 // host KV: the sequence was cut back to n rows (set_n_past / bench_depth): rows from hc_new = n rounded down to H
 // come from the ring again (copied back from host RAM where the ring has moved on); cached blocks >= hc_new dropped
+int Qwen35::rows_to_flush() const { return kvh_ ? hc_ + qsa_H_ + QSA_LAG - n_past_ : INT_MAX; }
+
 void Qwen35::kvh_rewind(int n) {
     if (!kvh_) return;
     const int hn = std::max(0, (n - QSA_LAG) / qsa_H_ * qsa_H_);
@@ -501,25 +626,28 @@ void Qwen35::kvh_rewind(int n) {
     const size_t rowb = (size_t) c_.n_head_kv * kv_rb_, ib = (size_t) c_.idx_dim * 2;
     for (size_t il = 0; il < kv_k_.size(); ++il) {
         if (!hk_[il]) continue;
-        for (int r0 = hn; r0 < hc_; r0 += qsa_H_) {   // H divides W: a segment never wraps
+        hipStream_t s = lst((int) il);
+        DevScope ds(split_ ? owner((int) il) : -1);   // the kernel launches on the layer's card
+        // H divides W: a segment never wraps. Two segments at most (n < hn + H + LAG): a third would land on the first one's rows
+        for (int r0 = hn; r0 < std::min(hc_, hn + qsa_W_); r0 += qsa_H_) {
             const size_t r = (size_t) (r0 % qsa_W_);
-            G9_CK(hipMemcpyAsync((uint8_t *) kv_k_[il].p + r * rowb, hk_[il] + (size_t) r0 * rowb, (size_t) qsa_H_ * rowb, hipMemcpyHostToDevice, st_));
-            G9_CK(hipMemcpyAsync((uint8_t *) kv_v_[il].p + r * rowb, hv_[il] + (size_t) r0 * rowb, (size_t) qsa_H_ * rowb, hipMemcpyHostToDevice, st_));
-            G9_CK(hipMemcpyAsync((uint8_t *) ik_[il].p + r * ib, hik_[il] + (size_t) r0 * ib, (size_t) qsa_H_ * ib, hipMemcpyHostToDevice, st_));
+            G9_CK(hipMemcpyAsync((uint8_t *) kv_k_[il].p + r * rowb, hk_[il] + (size_t) r0 * rowb, (size_t) qsa_H_ * rowb, hipMemcpyHostToDevice, s));
+            G9_CK(hipMemcpyAsync((uint8_t *) kv_v_[il].p + r * rowb, hv_[il] + (size_t) r0 * rowb, (size_t) qsa_H_ * rowb, hipMemcpyHostToDevice, s));
+            G9_CK(hipMemcpyAsync((uint8_t *) ik_[il].p + r * ib, hik_[il] + (size_t) r0 * ib, (size_t) qsa_H_ * ib, hipMemcpyHostToDevice, s));
         }
-        k_kvh_drop<<<(qsa_S_ + 255) / 256, 256, 0, st_>>>(kmap_[il].as<int>(), krev_[il].as<int>(), qsa_S_, hn / c_.idx_pool);
+        k_kvh_drop<<<(qsa_S_ + 255) / 256, 256, 0, s>>>(kmap_[il].as<int>(), krev_[il].as<int>(), qsa_S_, hn / c_.idx_pool);
     }
     hc_ = hn;
-    G9_CK(hipStreamSynchronize(st_));
+    sync_both();
 }
 
 // bench_depth under QSA: n zero rows (K / V, raw and pooled indexer keys; host KV: host RAM too)
 void Qwen35::qsa_bench_depth(int n) {
-    for (auto & b : ik_) if (b.p) G9_CK(hipMemsetAsync(b.p, 0, b.n, st_));
-    for (auto & b : ip_) if (b.p) G9_CK(hipMemsetAsync(b.p, 0, b.n, st_));
+    for (size_t il = 0; il < ik_.size(); ++il) if (ik_[il].p) G9_CK(hipMemsetAsync(ik_[il].p, 0, ik_[il].n, lst((int) il)));
+    for (size_t il = 0; il < ip_.size(); ++il) if (ip_[il].p) G9_CK(hipMemsetAsync(ip_[il].p, 0, ip_[il].n, lst((int) il)));
     if (!kvh_) return;
     const size_t rowb = (size_t) c_.n_head_kv * kv_rb_, ib = (size_t) c_.idx_dim * 2;
-    G9_CK(hipStreamSynchronize(st_));
+    sync_both();
     for (size_t il = 0; il < kv_k_.size(); ++il) {
         if (!hk_[il]) continue;
         memset(hk_[il], 0, (size_t) n * rowb); memset(hv_[il], 0, (size_t) n * rowb); memset(hik_[il], 0, (size_t) n * ib);
@@ -560,6 +688,19 @@ void Qwen35::qsa_attn_q(int il, int qt0, int a, int n) {
     const int * sel = qsel_.as<int>() + (size_t) a * qsa_ldsel_;
     const int * map = kvh_ ? kmap_[il].as<int>() : nullptr;
     const int hcb = kvh_ ? hc_ / c.idx_pool : 0, Wb = kvh_ ? qsa_W_ / c.idx_pool : 1;
+    if (qsa_read_group() >= n && n > NMAX) {
+        float * e = qpart_.as<float>(), * ml = e + (size_t) rows * QS_KEYS, * wd = ml + (size_t) rows * QS_LDC * 2;
+        const uint8_t * K = (const uint8_t *) kv_k_[il].p, * V = (const uint8_t *) kv_v_[il].p;
+        static const bool pfa = !getenv("G9_PF_ATT") || atoi(getenv("G9_PF_ATT")) != 0;   // k_qs_e2 / k_qs_v2 (qwen4_qsread.inc), same bits
+        if (pfa) k_qs_e2<1><<<dim3(QS_KEYS / 64, c.n_head_kv, n), 64, 0, st_>>>(q_.as<float>() + qo, K, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, ml, c.n_head_kv, nh, c.attn_scale);
+        else
+        k_qs_e<11><<<dim3(3, c.n_head_kv, n), 704, 0, st_>>>(q_.as<float>() + qo, K, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, ml, c.n_head_kv, nh, c.attn_scale);
+        k_qs_w<<<rows, 64, 0, st_>>>(ml, wd);
+        if (pfa) k_qs_v2<2><<<dim3(1, c.n_head_kv, n), 128, 0, st_>>>(V, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, wd, gate_.as<float>() + qo, ao_.as<float>() + qo, c.n_head_kv, nh);
+        else
+        k_qs_v<4><<<dim3(1, c.n_head_kv, n), 256, 0, st_>>>(V, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, wd, gate_.as<float>() + qo, ao_.as<float>() + qo, c.n_head_kv, nh);
+        return;
+    }
     const dim3 gr(c.n_head_kv, QSA_NCH, n);
     const uint8_t * Kp = (const uint8_t *) kv_k_[il].p, * Vp = (const uint8_t *) kv_v_[il].p;
     if (kvq8_) k_attn_sel<8, true><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, qpart_.as<float>(),
@@ -590,7 +731,7 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase) {
     const int n1 = std::min(nt, R - pbase % R);
     prep(0, n1);
     if (n1 < nt) prep(n1, nt - n1);
-    const int s0 = nt > mv_cols_ ? 0 : std::max(0, lim - pbase);
+    const int s0 = nt > NMAX ? 0 : std::max(0, lim - pbase);
     for (int tk = 0; tk < s0; ++tk) {   // decode()'s launch (layer_attn's per-token loop, gqa 8); rows 0 .. n_kv - 1 never wrap here
         const int n_kv = pbase + tk + 1;
         const size_t qo = (size_t) tk * nh * hd;
@@ -605,15 +746,23 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase) {
     const int nq = nt - s0, NHI = c.idx_heads, DI = c.idx_dim;
     mv(L(il, "indexer.q_proj.weight"), xn_.as<float>() + (size_t) s0 * E, E, qir_.as<float>(), nq);   // BF16: mv_f32
     k_idx_q<<<dim3(NHI, nq), DI, 0, st_>>>(qir_.as<float>(), Vv(L(il, "indexer.q_norm.weight")), qiq_.as<float>(), NHI, c.eps, rp, pos4[0] + s0, img_pos_ ? img_pos_ + 4 * s0 : nullptr);
-    const int QG = qsa_group();
+    const int QG = qsa_group(), AG = std::max(QG, qsa_read_group());
     const float scale = 1.0f / sqrtf((float) DI);
-    for (int g0 = 0; g0 < nq; g0 += QG) {
-        const int ng = std::min(QG, nq - g0), t0 = pbase + s0 + g0, nbm = (t0 + ng) / P;
-        k_qsa_score<4><<<dim3((nbm + 255) / 256, (ng + QSA_QT - 1) / QSA_QT), 256, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
+    for (int a0 = 0; a0 < nq; a0 += AG) {
+    const int na = std::min(AG, nq - a0);
+    for (int g0 = a0; g0 < a0 + na; g0 += QG) {
+        const int ng = std::min(QG, a0 + na - g0), t0 = pbase + s0 + g0, nbm = (t0 + ng) / P;
+        static const bool sg = !getenv("G9_QSA_SC") || atoi(getenv("G9_QSA_SC")) != 0;   // 0: k_qsa_score for prompts too
+        if (sg && ng >= 8)
+            k_qs_score<4, 4, 1><<<dim3((nbm + 63) / 64, (ng + 3) / 4), 64, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
+                ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
+        else
+            k_qsa_score<4><<<dim3((nbm + 255) / 256, (ng + QSA_QT - 1) / QSA_QT), 256, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
             ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
-        k_qsa_topk<<<ng, 1024, 0, st_>>>(qsc_.as<float>(), qsa_ldsc_, t0, P, qsa_kb_, qsel_.as<int>(), qsa_ldsel_);
-        qsa_attn_q(il, s0 + g0, 0, ng);
+        k_qsa_topk<<<ng, 1024, 0, st_>>>(qsc_.as<float>(), qsa_ldsc_, t0, P, qsa_kb_, qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_, qsa_ldsel_);
     }
-    mv(L(il, "attn_output.weight"), ao_.as<float>(), (int64_t) nh * hd, t_.as<float>(), nt);
+    qsa_attn_q(il, s0 + a0, 0, na);
+    }
+    out_attn(il, nt);
     return true;
 }
