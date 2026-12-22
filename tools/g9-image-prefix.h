@@ -4,7 +4,7 @@
 
 struct ImageProfile {
     std::string definition;
-    bool batch = false;
+    bool batch = false, system = false;
     int length = 0;
     bool prepare_only = false;
 };
@@ -70,12 +70,47 @@ static int image_prefix_length(const httplib::Request & request, const json & me
     return int(n);
 }
 
+// Use synthetic first turns so neither conversation history nor the
+// user's first word can become part of a persistent system snapshot.
+static void select_disk_prefix(const httplib::Request & rq, const json & msgs,
+        const common_chat_params & cp, const Text & tx, const char * marker,
+        const std::vector<int32_t> & tokens, const std::vector<ImgSpan> & images,
+        ImageProfile & profile, const common_chat_templates_inputs & input) {
+    const char * root = getenv("G9_IMAGE_CACHE_DIR");
+    if (!root || !*root) return;
+    if (!images.empty()) {
+        profile.length = image_prefix_length(rq, msgs, cp, tx, marker, tokens, images, profile);
+    } else if (rq.get_header_value("X-Ruby-Cache-Profile") == "system-tools" &&
+               !rq.has_header("X-Ruby-Skill") && !rq.has_header("X-Ruby-Stage")) {
+        auto in = input;
+        size_t i = 0;
+        while (i < in.messages.size() && (in.messages[i].role == "system" || in.messages[i].role == "developer")) ++i;
+        if ((!i && in.tools.empty()) || i == in.messages.size() || in.messages[i].role != "user") return;
+        in.messages.resize(i);
+        in.messages.emplace_back();
+        in.messages.back().role = "user";
+        size_t n = tokens.size();
+        for (auto probe : {"Alpha", "98765"}) {
+            in.messages.back().content = probe;
+            const auto alt = tx.prompt_tokens(common_chat_templates_apply(tx.templates(), in));
+            n = std::mismatch(tokens.begin(), tokens.begin() + std::min(n, alt.size()), alt.begin()).first - tokens.begin();
+        }
+        if (n < 1024 || n + 1 >= tokens.size()) return;
+        profile.system = true;
+        profile.length = int(n);
+        profile.definition = "system-tools-v1";
+    }
+    if (profile.length)
+        profile.definition = json::array({profile.definition, common_chat_templates_source(tx.templates()),
+                                          common_chat_templates_source(tx.templates(), "tool_use")}).dump();
+}
+
 // The directory and profile are local configuration. No request supplies a path.
 class ImagePrefixCache {
     std::string identity;
 public:
-    ImagePrefixCache(const std::string & model, int context, bool q8)
-        : identity(prefix_disk::fingerprint(model, context, q8)) {}
+    ImagePrefixCache(const std::string & model, int context, bool q8, int depth, const std::string & head)
+        : identity(prefix_disk::fingerprint(model, context, q8, depth, head)) {}
 
     template<class Slot, class Feed>
     bool prepare(Qwen35 & model, Slot & slot, const std::vector<int32_t> & tokens,
@@ -95,17 +130,27 @@ public:
         }
         if (size > (768ULL << 20)) return false;
         const auto key = hash.finish();
-        const auto dir = std::filesystem::path(getenv("G9_IMAGE_CACHE_DIR")) / "image-analysis" /
-                         (profile.batch ? "composition-pose-batch" : "composition-pose");
+        const auto dir = std::filesystem::path(getenv("G9_IMAGE_CACHE_DIR")) /
+                         (profile.system ? "chat/system-tools" : profile.batch ?
+                             "image-analysis/composition-pose-batch" : "image-analysis/composition-pose");
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         if (ec) return false;
         const auto space = std::filesystem::space(dir, ec);
         if (ec) return false;
         const auto path = dir / (key + ".kv");
+        // Keep multiple model/template combinations. Do not delete snapshots
+        // from other configurations or grow without bound on varying prompts.
+        if (!std::filesystem::exists(path, ec)) {
+            int count = 0;
+            for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+                if (it->path().extension() == ".kv" && ++count >= 16) return false;
+            if (ec) return false;
+        }
         slot.ck->clear();
         slot.cur.clear();
         model.reset();
+        G9_CK(hipStreamSynchronize(model.stream()));
         auto before = clk::now();
         const bool hit = prefix_disk::File().copy(path, regions, size, key, false);
         if (hit) model.resume_image_prefix(tokens.data(), n);
@@ -121,17 +166,9 @@ public:
                 if (profile.prepare_only) throw std::runtime_error("image prefix save failed");
                 return true;
             }
-            // Each profile owns its own generation. Publish before retiring old snapshots.
-            for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-                const auto & old = it->path();
-                const auto stem = old.stem().string();
-                if (old != path && old.extension() == ".kv" && stem.size() == 64 &&
-                    stem.find_first_not_of("0123456789abcdef") == std::string::npos)
-                    unlink(old.c_str());
-            }
         }
         reused = hit ? n : 0;
-        fprintf(stderr, "image prefix %s: %d tokens, %zu bytes, %.1f ms, %s\n",
+        fprintf(stderr, "disk prefix %s: %d tokens, %zu bytes, %.1f ms, %s\n",
                 hit ? "restore" : "save", n, size,
                 std::chrono::duration<double, std::milli>(clk::now() - before).count(), key.c_str());
         return true;

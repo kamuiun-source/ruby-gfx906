@@ -56,8 +56,9 @@ struct DraftSwitch {
     bool dflash() const { return !on || cur == 1; }
     void go(int m) { if (m != cur) { cur = m; fresh = true; ++n_sw; } }
     void seen(int tokens, double t) {
+        // Forced DFlash2 bypasses go(), so cur still points at MTP.
+        if (!on) { ++n[1]; tok[1] += tokens; ms[1] += t; return; }
         ++n[cur];
-        if (!on) return;
         if (!fresh || n[cur] == 1) {   // the first cycle after a switch also pays for the catch-up
             const double k = cur == best ? 0.96 : 1.0;   // a trial counts whole, the one in use over its last ~25 cycles
             tok[cur] = tok[cur] * k + tokens; ms[cur] = ms[cur] * k + t;

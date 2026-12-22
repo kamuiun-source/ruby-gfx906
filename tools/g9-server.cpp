@@ -368,7 +368,7 @@ public:
     bool kv_host() const override { return m_->kv_host(); }
     void set_slot_base(int b) { pf_off_ = b; }   // --cards: the slot ids of this card's gauges start at b
     Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax, int dev = 0)
-        : image_cache_(path, n_ctx, kv_q8), mtp_d_(mtp_d), n_ctx_(n_ctx), bmax_(std::max(1, std::min(bmax, (int) Qwen35::BMAX))) {
+        : image_cache_(path, n_ctx, kv_q8, mtp_d, mtp_file), mtp_d_(mtp_d), n_ctx_(n_ctx), bmax_(std::max(1, std::min(bmax, (int) Qwen35::BMAX))) {
         tx = std::make_unique<Text>(path);
         G9_CK(hipSetDevice(dev));   // the llama backend init leaves another card current when several are visible
         f_.open(path);
@@ -684,7 +684,7 @@ private:
                 s, wait, o.t_prompt, o.t_gen, o.n_prompt, o.n_reused, o.n_gen, o.finish.c_str(), o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0,
                 S.dflash ? "DFlash2" : S.mode == 0 ? "plain" : S.mode == 1 ? "greedy" : "sampled", S.mode && !o.cycles ? " (MTP off: shared)" : "");
         if (S.dflash && o.cycles) fprintf(stderr, ", width %d, %d cycles, accepted %d/%d", drafter_->depth(), o.cycles, o.accepted, S.drafted);
-        else if (o.cycles) fprintf(stderr, ", %d MTP cycles (%.2f drafts accepted a cycle)", o.cycles, (double) o.accepted / o.cycles);
+        else if (o.cycles) fprintf(stderr, ", %d %s cycles (%.2f drafts accepted a cycle)", o.cycles, S.sw.n[1] ? (S.sw.n[1] == o.cycles ? "DFlash2" : "MTP/DFlash2") : "MTP", (double) o.accepted / o.cycles);
         if (prof_ && pf_steps_) fprintf(stderr, "; engine since last: %d plain steps (mean width %.2f), decode %.1f ms, pick %.1f ms, emit %.1f ms a step",
                                         pf_steps_, (double) pf_cols_ / pf_steps_, pf_dec_ / pf_steps_, pf_pick_ / pf_steps_, pf_emit_ / pf_steps_);
         fprintf(stderr, "\n");
@@ -1582,6 +1582,7 @@ private:
         };
         if (act.size() == 1 && S_[act.front()].dflash) {
             run(act, [&] { dflash_cycle(S_[act.front()]); });
+            if (S_[act.front()].job && S_[act.front()].done) finish(act.front());
             return;
         }
         auto mean = [](double & v, double x, int n) { v += (x - v) / std::min(n, 16); };
@@ -1861,7 +1862,7 @@ private:
         rd_slot_ = -1;
         try {
             if (!rd_err_.empty()) throw std::runtime_error(rd_err_);
-            first(s, rd_row_);
+            if (rd_row_) first(s, rd_row_);  // preparation completes without a logits row
         } catch (const std::exception & e) { fail(s, e.what()); }
         S.reading = false; S.ready = true;
         sw_.end([] { return "taking a prompt back from the reader"; });
@@ -3654,8 +3655,8 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "g9-server: %zu image%s (%d from the encoder cache) in %.0f ms (%s encoder), %zu prompt tokens, encode %.1f ms\n",
                     images.size(), images.size() == 1 ? "" : "s", hits, ems, vis->encoder_backend(), p.toks.size(), encode_ms);
         }
-        if (rq && !g.imgs.empty() && n_slots == 1 && cards.size() <= 1 && arch == Arch::QWEN35 && dflash_path.empty() && !mtp_d)
-            g.image_prefix.length = image_prefix_length(*rq, msgs, cp, tx, vis->marker(), p.toks, g.imgs, g.image_prefix);
+        if (rq && cards.size() <= 1 && arch == Arch::QWEN35 && dflash_path.empty())
+            select_disk_prefix(*rq, msgs, cp, tx, g.imgs.empty() ? nullptr : vis->marker(), p.toks, g.imgs, g.image_prefix, in);
         if (rq && rq->get_header_value("X-Ruby-Cache-Prepare") == "1" && !g.image_prefix.prepare_only)
             throw std::invalid_argument("no compatible image prefix");
         static const bool think_room = getenv("G9_THINK_ROOM") && atoi(getenv("G9_THINK_ROOM")) != 0;

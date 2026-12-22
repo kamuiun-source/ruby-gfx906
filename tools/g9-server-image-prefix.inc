@@ -5,7 +5,9 @@
         Slot & S = S_[s];
         Job & j = *S.job;
         GenOut & out = j.out;
+        if (!j.r.image_prefix.prepare_only && L >= size_t(j.r.image_prefix.length)) return false;
         if (image_cache_.prepare(m, S, j.T, j.r.image_prefix, feed_text, L)) {
+            S.mtp_n = mtp_d_ > 0 ? j.r.image_prefix.length : 0;
             live_[s].n_prompt_cache.store((int) L, std::memory_order_relaxed);
             out.n_reused = (int) L;
             if (j.r.image_prefix.prepare_only) {
