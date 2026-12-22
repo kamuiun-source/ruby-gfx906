@@ -24,6 +24,8 @@ public:
 };
 }
 
+#include "qwen4_verify8_gdn.inc"
+
 bool Qwen35::q4_project_qkvz(const DevMat *w, int rows) {
     if (!w || qkv_.n < (size_t)rows * w->L.N * sizeof(float)) return false;
     const int E = c_.n_embd;
@@ -119,7 +121,8 @@ void Qwen35::forward_verify(const VerifyBatch &batch) {
             static const bool merged = !getenv("G9_QKVZ_N") || atoi(getenv("G9_QKVZ_N")) != 0;
             const bool joint = merged && w && qkvs_per_ >= (size_t)NMAX * w->L.N && q4_project_qkvz(w, rows);
             const DevMat &out = M(L(il, "ssm_out.weight"));
-            for (int i = 0; i < batch.count; ++i) {
+            const bool batched = joint && q4_verify8_gdn(il, batch, w->L.N);
+            if (!batched) for (int i = 0; i < batch.count; ++i) {
                 const auto &l = batch.lanes[i];
                 use_slot(l.slot);
                 auto &bank = verify_banks_[l.slot];

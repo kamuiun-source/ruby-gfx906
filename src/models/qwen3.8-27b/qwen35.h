@@ -256,6 +256,7 @@ private:
     struct VerifyBank { DevBuf gates, qkv, table; };
     std::vector<VerifyBank> verify_banks_;
     VerifyBatch verify_pending_;
+    bool q4_verify8_gdn(int il, const VerifyBatch &batch, int64_t stride);
     bool q4_project_qkvz(const DevMat *w, int rows);
     void layer_gdn(int il);
     void layer_gdn_n(int il, int nt, const int * slots = nullptr, int C = 0, const float *projected = nullptr);   // slots: nt / C of them, C columns each              // forward_n: no state write, saves k / v / gates for commit

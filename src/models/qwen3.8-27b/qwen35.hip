@@ -752,13 +752,17 @@ __global__ void __launch_bounds__(512) k_gdn_head_nb(int nt, const block_q8_1 * 
 //   qs / ks [nt][Hk][SV] (normalised q, k), vs [nt][H][SV], gs [nt][H][2] (g, beta), so [nt][H][SV] (scaled output)
 // pre: block (h, tk) runs steps 1-3 of k_gdn_head_n for token tk (the conv window comes from qkv rows tk - KC + 1 ..
 // tk, or the stored window before row 0); block (h, nt - 1) also writes the new window to sout.
-template <int SV, int BF>
+#include "qwen4_verify8_gdn.h"
+template <int SV, int BF, bool Batch = false>
 __global__ void __launch_bounds__(512) k_gdn_pf_pre(int nt, const block_q8_1 * __restrict__ xq, const float * __restrict__ xf,
         const uint8_t * __restrict__ wa, const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt,
-        const float * __restrict__ sa, const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin,
+        const float * __restrict__ sa, const float * __restrict__ qkv, int conv_dim, std::conditional_t<Batch, GdnVerify8, const float *> window,
         const float * __restrict__ cw, int KC, int key_dim, float * __restrict__ qs, float * __restrict__ ks, float * __restrict__ vs,
         float * __restrict__ gs, int Hk, int H, float eps, float * __restrict__ sout, int64_t qst = 0) {   // qst: floats between qkv rows (0: conv_dim); sout null: the window is not saved
     if (qst == 0) qst = conv_dim;
+    const float * __restrict__ sin;
+    if constexpr (Batch) sin = window.pre(xq, xf, nbE, qkv, qst, conv_dim, key_dim, qs, ks, vs, gs);
+    else sin = window;
     __shared__ float sq[SV], sk[SV], red[16];
     const int t = threadIdx.x, h = blockIdx.x, tk = blockIdx.y, hk = h % Hk, wv = t / 64;
     const int part = t / SV, j = t % SV;
@@ -1085,10 +1089,13 @@ static __device__ __forceinline__ float row16_sum(float v) {
 // columns y * TB / 16 .. + TB / 16 of head h with k_gdn_pf_scan's lanes and sum order. k, q, v, g come in chunks of TC
 // tokens through LDS, the next chunk loaded into registers while this one runs (the one-step register prefetch left
 // a global load's latency in every step of the serial loop)
-template <int SV, int TB, int TC, bool DPP>   // DPP: row16_sum for the two 16-lane sums
-__global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict__ S, const float * __restrict__ qs,
+template <int SV, int TB, int TC, bool DPP, bool Batch = false>   // DPP: row16_sum for the two 16-lane sums
+__global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, std::conditional_t<Batch, GdnVerify8, float *> state, const float * __restrict__ qs,
         const float * __restrict__ ks, const float * __restrict__ vs, const float * __restrict__ gs, float * __restrict__ so,
         int Hk, int H, float scale, bool save = true) {   // save false: S stays (a draft check; k_gdn_commit advances it)
+    float * __restrict__ S;
+    if constexpr (Batch) S = state.scan(qs, ks, vs, gs, so, Hk * SV, H * SV);
+    else S = state;
     constexpr int LPC = 16, RPL = SV / LPC, CPP = TB / LPC, NKQ = TC * SV / TB;
     static_assert(TC * SV % TB == 0 && TC * CPP <= TB && 2 * TC <= TB && LPC == 16, "scan_c staging");
     __shared__ float lk[TC][SV], lq[TC][SV], lv[TC][CPP], lg[TC][2];
@@ -1144,7 +1151,7 @@ __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict
             if (lc == 0) so[((int64_t) (c0 + tt) * H + h) * SV + col] = at * scale;
         }
     }
-    if (!save) return;
+    if (Batch || !save) return;
     float * row = S + ((int64_t) h * SV + col) * SV;
 #pragma unroll
     for (int r = 0; r < RPL; ++r) row[r * LPC + lc] = m[r];

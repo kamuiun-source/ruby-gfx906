@@ -613,6 +613,7 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
 
 #include "qwen4_moe_v4_sload_short.inc"
 #include "qwen4_moe_v4_sload.inc"
+#include "qwen4_moe_down_verify8.inc"
 
 // qwen4 MoE FFN for nt <= mv_cols_ (decode, forward_n) in 3 launches: router + route (k_q4_router), k_q4_gu (experts +
 // shared gate / up / SwiGLU -> q8_1), k_q4_down (experts + shared down + weighted sum -> t_). G9_MOE_FUSE=0: layer_moe's
@@ -699,6 +700,8 @@ bool Qwen35::q4_moe(int il, int nt) {
     else if (e8) Q4_GU(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
     else if (tg == GGML_TYPE_Q4_K) { if (s8) Q4_GU(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0); else Q4_GU(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K); }
     else { if (s8) Q4_GU(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0); else Q4_GU(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K); }
+    if (nt == 8 && g_q4_slots && !verify_banks_.empty() && s8 && !e8 &&
+        try_q4_moe_down_verify8(Wd, Sd, ids, wts, sg, hq, shq, mdn_.as<float>(), msh_.as<float>(), out, st_)) return true;
     if (e8) Q4_DN(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
     else if (td == GGML_TYPE_Q5_K) { if (s8) Q4_DN(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0); else Q4_DN(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K); }
     else { if (s8) Q4_DN(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0); else Q4_DN(GGML_TYPE_Q6_K, GGML_TYPE_Q5_K); }
