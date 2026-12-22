@@ -60,6 +60,8 @@ first tuned launch is logged as `G9_VISION_FA72`.
 
 ## MI50 server with Enpitsu-JA and shared model files
 
+For the current [Enpitsu-JA MTP launch](enpitsu-ja-mtp.md), use `scripts/start-enpitsu-ja.sh`. The example below is for the earlier single-slot DFlash2 setup.
+
 Set `model_dir` to the host directory mounted at `/models` and set
 `render_node` to the MI50 render device. Run from the checkout with the
 HIP-enabled `build/bin/g9-server` already built. The two Enpitsu-JA shards
