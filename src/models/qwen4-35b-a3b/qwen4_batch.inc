@@ -11,7 +11,7 @@
 // dense attention for B columns at once: the one-column kernels' bodies, a grid dimension over the columns (each
 // column's own KV cache, length and position from the table), so the columns' small launches run side by side.
 struct AttnBCol { uint8_t * kc, * vc; const __half * K, * V; int pos, n_kv, CH, nch; };
-struct AttnBTab { AttnBCol c[8]; };
+struct AttnBTab { AttnBCol c[VerifyBatch::max_rows]; };
 
 __global__ void k_attn_prep_b(AttnBTab tab, const float * __restrict__ qg, const float * __restrict__ kin, const float * __restrict__ vin,
         const float * __restrict__ qn, const float * __restrict__ kn, float * __restrict__ qout, float * __restrict__ gate,
@@ -223,7 +223,7 @@ void Qwen35::q4_attn_b(int il, const int * slots, int B, const int *offsets) {
     // (qwen4_slots_qsa.inc), not once a column; host KV: each column's kvh_get on its slot between top-K and the
     // attention, as before (G9_QSA_B=0: off; 2: VRAM f16 KV only)
     static const int qb = getenv("G9_QSA_B") ? atoi(getenv("G9_QSA_B")) : 1;
-    bool selb = qb > 0 && !dense && B > 1 && qsa_on_ && P > 0 && !img_pos_ && !attn_old_ && c.n_head == 8 * c.n_head_kv &&
+    bool selb = B <= qsa_group() && qb > 0 && !dense && B > 1 && qsa_on_ && P > 0 && !img_pos_ && !attn_old_ && c.n_head == 8 * c.n_head_kv &&
                 (qb == 1 || (!kvh_ && !kvq8_)) && (!kvh_ || qsa_S_ >= qsa_kb_);
     for (int b = 0; selb && b < B; ++b) { use_slot(slots[b]); selb = (n_past_ + (offsets ? offsets[b] : b % vc_)) + 1 > c.idx_topk + P - 1; }
     // q4-slotsmax: the indexer cache rows of all B columns in two launches, not two a column (G9_IDX_B=0: off)
@@ -302,11 +302,13 @@ void Qwen35::q4_attn_b(int il, const int * slots, int B, const int *offsets) {
     out_attn(il, B);
 }
 
+#include "qwen4_verify_kv_share.inc"
+
 // q4_attn_col's dense path for B columns (prep, split, combine as one launch each)
 bool Qwen35::q4_attn_dense_b(int il, const int * slots, int B, const int *offsets) {
     const QwenConfig & c = c_;
     const int hd = c.head_dim, nh = c.n_head, nkv = c.n_head_kv;
-    if (B > 8 || hd != 256) return false;
+    if (B > VerifyBatch::max_rows || hd != 256) return false;
     RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
     AttnBTab tab{};
     int ncm = 1;
@@ -327,8 +329,11 @@ bool Qwen35::q4_attn_dense_b(int il, const int * slots, int B, const int *offset
     const int64_t qs = (int64_t) nh * hd, ps = (int64_t) attn_nch() * nh * (hd + 2);
     k_attn_prep_b<<<dim3(nh + nkv, B), hd, (hd + 8) * 4, st_>>>(tab, qg_.as<float>(), kk_.as<float>(), vv_.as<float>(), Vv(L(il, "attn_q_norm.weight")),
         Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), nh, nkv, hd, c.eps, rp, kvq8_ ? 1 : 0);
-    auto split = kvq8_ ? k_attn_split_b<8, true> : k_attn_split_b<8>;
-    split<<<dim3(nkv, ncm, B), 256, 0, st_>>>(tab, q_.as<float>(), attn_part_.as<float>(), qs, ps, nkv, c.attn_scale, nh);
+    if (!(kvq8_ && offsets && il < c.n_layer && q4_verify_kv_share(tab, slots, B, q_.as<float>(),
+            attn_part_.as<float>(), qs, ps, nkv, c.attn_scale, nh, ncm, st_))) {
+        auto split = kvq8_ ? k_attn_split_b<8, true> : k_attn_split_b<8>;
+        split<<<dim3(nkv, ncm, B), 256, 0, st_>>>(tab, q_.as<float>(), attn_part_.as<float>(), qs, ps, nkv, c.attn_scale, nh);
+    }
     k_attn_combine_b<<<dim3(nh, 4, B), 1024, 0, st_>>>(tab, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), qs, ps, nh);
     return true;
 }

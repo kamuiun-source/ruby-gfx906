@@ -1,6 +1,7 @@
 // Target rows are slot-major. Each lane starts with its pending token, then
 // the proposal tokens. Origins (lookup or head) belong to the caller.
 #pragma once
+#include "verify_budget.h"
 #include <array>
 #include <cstdint>
 #include <stdexcept>
@@ -10,12 +11,17 @@ namespace g9 {
 class VerifyBatch {
 public:
     static constexpr int max_slots = 4;
-    static constexpr int max_rows = 8;
+    static constexpr int max_rows = 16;
     static constexpr int max_drafts = 3;
+    int capacity = 8;
+    VerifyBatch() = default;
+    explicit VerifyBatch(int limit) : capacity(limit) {
+        if (limit != 8 && limit != 12 && limit != max_rows) throw std::invalid_argument("invalid row budget");
+    }
     struct Lane { int slot, first, width; };
 
     void add(int slot, int32_t pending, const int32_t *draft, int depth) {
-        if (slot < 0 || slot >= max_slots || count >= max_slots || depth < 1 || depth > max_drafts || !draft || rows + depth + 1 > max_rows)
+        if (slot < 0 || slot >= max_slots || count >= max_slots || depth < 1 || depth > max_drafts || !draft || rows + depth + 1 > capacity || rows + depth + 1 > max_rows)
             throw std::invalid_argument("invalid speculative batch shape");
         for (int i = 0; i < count; ++i)
             if (lanes[i].slot == slot) throw std::invalid_argument("duplicate speculative slot");

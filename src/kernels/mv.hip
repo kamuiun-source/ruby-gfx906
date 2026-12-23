@@ -549,13 +549,17 @@ static bool mv_wide(const DevMat & W, int64_t m, const block_q8_1 * y, int64_t y
 
 #include "mv_wide.inc"
 #include "mv_qwen4_q6_head8.inc"
+#include "mv_qwen4_verify16.inc"
+#include "mv_qwen4_q6_tile.inc"
 
 void mv_q8(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out, int64_t os, int nt, hipStream_t s, int ks, int64_t ps) {
     const block_q8_1 * yb = (const block_q8_1 *) y;
     if (nt == 5 && mv_wide<5>(W, m, yb, ys, out, os, s, ks, ps)) return;
     if (nt == 6 && mv_wide<6>(W, m, yb, ys, out, os, s, ks, ps)) return;
+    if (nt >= 8 && mv_qwen4_q6_tile(W, m, yb, ys, out, os, nt, s, ks)) return;
     if (nt == 7 && mv_qwen4_q6_head<7>(W, m, yb, ys, out, os, s)) return;
     if (nt == 8 && mv_qwen4_q6_head<8>(W, m, yb, ys, out, os, s)) return;
+    if (nt > 8 && nt <= 16 && mv_qwen4_verify16(W, m, yb, ys, out, os, nt, s, ks, ps)) return;
     if (nt >= 2 && nt <= 8 && mv_q4kn(W, m, yb, ys, out, os, nt, s, ks, ps)) return;
     if (nt >= 5 && nt <= 8 && mv_wide_n(W, m, yb, ys, out, os, nt, s, ks, ps)) return;
     if (W.L.row) {   // ks is always 1 here (mv_splits)

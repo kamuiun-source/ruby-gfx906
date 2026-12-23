@@ -103,6 +103,12 @@ public:
     // of every token (logits_n(i), device), the output-normed hidden of every token (h_n(i), device); KV rows are
     // written for all n. Per token the arithmetic is decode()'s, so the logits match decode() bit for bit.
     bool enable_verify_batch();
+    struct DraftLane {
+        int slot, index, rows, offset;
+        const float *h;
+        const int32_t *toks;
+    };
+    bool mtp_draft_batch(const DraftLane *lanes, int count, bool check);
     // A cohort uses one vocabulary and one output projection. Packed logits
     // are transient until the next proposal or target call.
     const float *project_drafts(float *hidden, int count);
@@ -256,6 +262,7 @@ private:
     struct VerifyBank { DevBuf gates, qkv, table; };
     std::vector<VerifyBank> verify_banks_;
     VerifyBatch verify_pending_;
+    bool q4_commit_packed(const int *keep);
     bool q4_verify8_gdn(int il, const VerifyBatch &batch, int64_t stride);
     bool q4_project_qkvz(const DevMat *w, int rows);
     void layer_gdn(int il);
@@ -457,6 +464,7 @@ private:
     float * q4_qkvz(int il);                                     // GDN decode qkv + z in one matvec; returns z (null: not applicable)
     const DevMat * q4_qkvz_mat(int il);                          // its checks + tune entry: the merged qkv+z matrix, or null
     void ple_prep(const int32_t * toks, int n);                  // host: the n-gram windows (ple_all_); ple_apply gathers
+    bool q4_verify_ple(const VerifyBatch &batch);
     void ple_gather();                                           // host: hash + gather of ple_all_ -> pemb_ (overlaps layer 0)
     struct PleAhead { std::thread t; std::atomic<int> at{0}; std::atomic<bool> stop{false}; std::vector<int64_t> all; ~PleAhead() { stop = true; if (t.joinable()) t.join(); } };
     bool ple_ahead(const int32_t * toks, int n, PleAhead & a);   // prefill: a host thread asks for the pages of the whole prompt's rows; false: off

@@ -13,10 +13,12 @@
 #include <vector>
 
 using namespace g9;
+#include "g9-verify-wide.inc"
 
 int main(int argc, char **argv) try {
-    if (argc != 5 || (std::strcmp(argv[3], "--write") && std::strcmp(argv[3], "--check"))) {
-        std::fprintf(stderr, "usage: g9-verify8 MODEL MTP --write|--check FILE\n");
+    const bool shared = argc >= 4 && !std::strcmp(argv[3], "--check-shared");
+    if ((argc != 5 && argc != 6) || (!shared && std::strcmp(argv[3], "--write") && std::strcmp(argv[3], "--check"))) {
+        std::fprintf(stderr, "usage: g9-verify8 MODEL MTP --write|--check|--check-shared FILE [12|16|pairs]\n");
         return 2;
     }
     const bool write = !std::strcmp(argv[3], "--write");
@@ -41,6 +43,18 @@ int main(int argc, char **argv) try {
         std::vector<int32_t> prompt(past[slot]);
         for (int i = 0; i < past[slot]; ++i) prompt[i] = 500 + (i * 709 + slot * 71) % 30000;
         m.prefill(prompt.data(), past[slot], true);
+    }
+    // Exercise concurrent-safe dispatch with fixed inputs. The actual reader
+    // runs only in the companion continuous server benchmark.
+    m.card_shared = shared;
+    if (argc == 6) {
+        if (!write && !std::strcmp(argv[5], "pairs")) {
+            if (!verify_budget_pair()) throw std::runtime_error("pair check requires G9_MTP_BUDGET_PAIR=1 and G9_MTP_BUDGET=1");
+            return verify_wide(m,past,file,16,false,true);
+        }
+        const int limit = !std::strcmp(argv[5],"12") ? 12 : !std::strcmp(argv[5],"16") ? 16 : 0;
+        if (!limit || (!write && verify_budget_rows()!=limit)) throw std::runtime_error("invalid wide test budget");
+        return verify_wide(m,past,file,limit,write);
     }
     const auto st = m.stream();
     const size_t vocab = m.n_vocab();
