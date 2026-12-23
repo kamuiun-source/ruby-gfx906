@@ -41,10 +41,19 @@ bool Qwen35::q4_verify_ple(const VerifyBatch &batch) {
     if (prow_.size() < (size_t)rows * E || pemb_.n < ebytes || pval_.n < ebytes ||
         pkey_.n < hbytes || pn_.n < hbytes || pg_.n < hbytes || hres_.n < hbytes) return false;
 
-    // mv_f32 splits into 4/2/1 columns with an unchanged waves_for(layout)
-    // and the same lane reduction. Keep quantized projection dispatch untouched.
+    // Prompt-Omni uses Q4_K ROW projections. mv() quantizes all packed
+    // activations once for both matrices. ROW's column batching preserves
+    // the per-row chunk order and reduction tree. Keep other quantized
+    // layouts on the per-slot path.
     const std::string p = L(c_.ple_layer, "ple_");
-    if (M(p + "key.weight").quant() || M(p + "value.weight").quant()) return false;
+    const DevMat &key = M(p + "key.weight"), &value = M(p + "value.weight");
+    const auto q4row = [](const DevMat &w) {
+        return w.L.type == GGML_TYPE_Q4_K && w.L.row && !w.L.r4;
+    };
+    const bool q4 = q4row(key) && q4row(value);
+    if (key.quant() || value.quant()) {
+        if (!q4 || q8_.n < (size_t)rows * q8_bytes(E)) return false;
+    }
     Q4VerifyPle table{};
     ple_bat_.resize((size_t)rows * (NP + 1));
     for (int i = 0; i < batch.count; ++i) {
@@ -81,7 +90,8 @@ bool Qwen35::q4_verify_ple(const VerifyBatch &batch) {
         pg_.as<float>(), pn_.as<float>(), E, c_.eps);
     k_q4_verify_ple_conv<<<dim3((HW + 255) / 256, batch.count), 256, 0, st_>>>(table,
         pn_.as<float>(), pg_.as<float>(), Vv(p + "conv1d.weight"), hres_.as<float>(), HW, c_.ple_conv, c_.ple_ngram);
-    static const int hit = fprintf(stderr, "Qwen4 packed PLE: %d slots, %d rows, one upload\n", batch.count, rows);
+    static const int hit = fprintf(stderr, "Qwen4 packed PLE: %d slots, %d rows, one upload, %s projections\n",
+                                   batch.count, rows, q4 ? "Q4_K ROW" : "float");
     (void)hit;
     return true;
 }

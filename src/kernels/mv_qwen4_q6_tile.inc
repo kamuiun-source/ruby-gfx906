@@ -67,7 +67,7 @@ static bool mv_qwen4_q6_tile(const DevMat &W, int64_t m, const block_q8_1 *y, in
     }();
     const auto &l = W.L;
     if (!on || !g_wide || g_generic || nt < 8 || nt > 16 || MvVerify16Scope::active_rows != nt ||
-        !l.row || l.r4 || l.type != GGML_TYPE_Q6_K || l.K != 2048 || l.N != 248320 ||
+        !l.row || l.r4 || l.type != GGML_TYPE_Q6_K || l.K != 2048 || (l.N != 248320 && l.N != 12288) ||
         l.n_mat != 1 || ks != 1) return false;
     constexpr int rows = 4;
     fk::q6_verify_tile<rows,2><<<l.N/rows,64,0,s>>>(W.mat(m),l.row_bytes,y,ys,out,os,nt);

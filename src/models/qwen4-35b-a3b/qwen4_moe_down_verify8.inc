@@ -1,12 +1,3 @@
-// Both consumers must be eligible before overwriting the router logits.
-static bool q4_verify_grouped_down_enabled() {
-    static const bool enabled = [] {
-        const char * value = getenv("G9_QWEN4_MOE_DOWN_VERIFY8");
-        return value && strcmp(value, "1") == 0;
-    }();
-    return enabled;
-}
-
 #include "qwen4_moe_down_verify8_device.inc"
 
 // Startup opt-in (default off). Requires G9_MOE_FUSE and the 8..16-row

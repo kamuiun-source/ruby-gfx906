@@ -372,6 +372,7 @@ public:
     void set_slot_base(int b) { pf_off_ = b; }   // --cards: the slot ids of this card's gauges start at b
     Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax, int dev = 0)
         : image_cache_(path, n_ctx, kv_q8, mtp_d, mtp_file), mtp_d_(mtp_d), n_ctx_(n_ctx), bmax_(std::max(1, std::min(bmax, (int) Qwen35::BMAX))) {
+        mtp_cost_.configure(path);
         tx = std::make_unique<Text>(path);
         G9_CK(hipSetDevice(dev));   // the llama backend init leaves another card current when several are visible
         f_.open(path);
@@ -1247,6 +1248,7 @@ private:
 
     using Proposals = std::array<Proposal, VerifyBatch::max_slots>;
 #include "g9-server-mtp-draft.inc"
+#include "g9-server-mtp-cost.inc"
     void propose_group(const std::vector<int> &active, Proposals &result) {
         Qwen35 &m = *m_;
         constexpr int N = VerifyBatch::max_slots;
@@ -1337,6 +1339,7 @@ private:
                     if (best < 0) break;
                     ++limit[best];
                 }
+                mtp_cost_.plan(active, S_, result, more, limit);
                 for (int i=0; i<n; ++i) {
                     auto &p = result[i];
                     if (p.ng) p.ng = p.depth = std::min(p.ng, limit[i]);
@@ -1367,6 +1370,7 @@ private:
             if (S_[s].pt.size() > Qwen35::NMAX) feed_pairs(s, Qwen35::NMAX);
         VerifyBatch batch(verify_budget_rows());
         Proposals proposals;
+        mtp_cost_.begin(rd_slot_, active.size());
         propose_group(active, proposals);
         for (int s : active) {
             const auto &p = proposals[batch.count];
@@ -1384,6 +1388,7 @@ private:
             settle(l.slot, d, p.depth, p.md0, p.ng, l.first, &keep[i], batch.rows, topk);
         }
         m.commit_verify(keep.data());
+        mtp_cost_.observe(batch, S_, keep);
         report_budget_overlap(batch);
     }
 

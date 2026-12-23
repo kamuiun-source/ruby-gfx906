@@ -10,6 +10,8 @@ Each change has its own page with usage, validation, and benchmark results where
 - [Qwen4 two-writer verification and continuous batching](qwen4-continuous-pair.md) compares the scheduler and variable-width pairs.
 - [Qwen4 packed verification during prefill and Q8_0 KV sharing](qwen4-overlap-kv.md) covers MI50 continuous batching at 8, 12 and 16 rows.
 - [Qwen4 four-writer optimizations](qwen4-four-writers.md) covers shared Expert groups, HC, PLE and GDN commits.
+- [Enpitsu-JA MTP cost policy](qwen4-radiance-review.md) covers two-writer selection, MI50 repeat runs and discarded experiments.
+- [Prompt-Omni Q4_K_M](qwen4-prompt-omni.md) covers quantized PLE, Expert groups, HyperConnections and DeltaNet on MI50.
 - [Qwen4 MXFP4 MoE prefill](qwen4-mxfp4-mmq.md) covers the opt-in flags, numerical comparison, and 32K cold-PLE benchmark on MI50.
 - [Qwen4 MXFP4 gate/up decode](qwen4-mxfp4-gate-up.md) covers the opt-in kernel, bitwise checks, and MI50 decode benchmarks with MTP off and at depth 2.
 - [Qwen4 MXFP4 down decode](qwen4-mxfp4-down.md) covers the opt-in kernel, bitwise checks, and MI50 measurements.

@@ -287,6 +287,9 @@ void Qwen35::ple_gather() {
     q4_table_us += (int64_t) (ms * 1e3);
     q4_ht.ms += ms; q4_ht.mx = std::max(q4_ht.mx, ms); ++q4_ht.calls; q4_ht.toks += n;
     ple_n_ = 0; ple_B_ = 0;
+    // Each upload replaces the activations at this address, including
+    // consecutive per-slot gathers when packed PLE is disabled.
+    if (q8_src_ == pemb_.as<float>()) q8_src_ = nullptr;
     float * pin = q4_stage(1, n);   // the embedding upload of this token / chunk (queued first) has to be done
     if (pin) {
         memcpy(pin, prow_.data(), (size_t) n * E * 4);

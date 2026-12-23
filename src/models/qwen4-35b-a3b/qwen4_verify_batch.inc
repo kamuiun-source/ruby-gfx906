@@ -56,10 +56,13 @@ const float * Qwen35::project_drafts(float *hidden, int count) {
     return output;
 }
 
+#include "qwen4_verify_row_gdn.inc"
+
 bool Qwen35::enable_verify_batch() {
     if (comm_ || rs_ || dfl_ || !c_.qwen4 || split_ || ts_ || kvh_ || !mtp_on_ || park_.size() < 2 || park_.size() > VerifyBatch::max_slots) return false;
     if (!verify_banks_.empty()) return true;
     const int original = slot_;
+    verify_row_gdn_ = q4_row_gdn_eligible();
     verify_banks_.resize(park_.size());
     // Slot zero can use the native forward_n scratch and its existing commit table.
     for (size_t s = 1; s < verify_banks_.size(); ++s) {
@@ -134,7 +137,7 @@ void Qwen35::forward_verify(const VerifyBatch &batch) {
             static const bool merged = !getenv("G9_QKVZ_N") || atoi(getenv("G9_QKVZ_N")) != 0;
             const bool joint = merged && w && qkvs_per_ >= (size_t)NMAX * w->L.N && q4_project_qkvz(w, rows);
             const DevMat &out = M(L(il, "ssm_out.weight"));
-            const bool batched = joint && q4_verify8_gdn(il, batch, w->L.N);
+            const bool batched = joint ? q4_verify8_gdn(il, batch, w->L.N) : q4_verify_row_gdn(il, batch);
             if (!batched) for (int i = 0; i < batch.count; ++i) {
                 const auto &l = batch.lanes[i];
                 use_slot(l.slot);

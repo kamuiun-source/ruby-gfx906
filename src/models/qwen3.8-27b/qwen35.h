@@ -263,6 +263,9 @@ private:
     std::vector<VerifyBank> verify_banks_;
     VerifyBatch verify_pending_;
     bool q4_commit_packed(const int *keep);
+    bool verify_row_gdn_ = false;
+    bool q4_row_gdn_eligible();
+    bool q4_verify_row_gdn(int il, const VerifyBatch &batch);
     bool q4_verify8_gdn(int il, const VerifyBatch &batch, int64_t stride);
     bool q4_project_qkvz(const DevMat *w, int rows);
     void layer_gdn(int il);
