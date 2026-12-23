@@ -1,5 +1,6 @@
 #pragma once
 #include "mv.h"
+#include "mv_qwen4_k_groups.h"
 
 namespace g9 {
 

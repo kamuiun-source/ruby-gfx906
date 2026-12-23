@@ -2,8 +2,8 @@
 // decode_batch, one slot a column. Each is the original's text with only the column's pointers / position taken from
 // QsaBTab (blockIdx of the column: k_idx_q y, k_qsa_score y, k_qsa_topk x, k_attn_sel z), so every column's values
 // are bit-identical to its own q4_attn_col launches. Regenerate when qwen4_qsa.inc's kernels change.
-struct IdxBTab { __half * ik[8]; __half * ip[8]; const int * pp[8]; int pb[8]; int j0[8]; int pos_off[8]; };
-struct QsaBTab { const __half * ip[8]; const uint8_t * K[8]; const uint8_t * V[8]; const int * map[8]; int pb[8]; int pos[8]; int hcb[8]; };
+struct IdxBTab { __half * ik[VerifyBatch::max_rows]; __half * ip[VerifyBatch::max_rows]; const int * pp[VerifyBatch::max_rows]; int pb[VerifyBatch::max_rows]; int j0[VerifyBatch::max_rows]; int pos_off[VerifyBatch::max_rows]; };
+struct QsaBTab { const __half * ip[VerifyBatch::max_rows]; const uint8_t * K[VerifyBatch::max_rows]; const uint8_t * V[VerifyBatch::max_rows]; const int * map[VerifyBatch::max_rows]; int pb[VerifyBatch::max_rows]; int pos[VerifyBatch::max_rows]; int hcb[VerifyBatch::max_rows]; };
 
 __global__ void __launch_bounds__(128) k_idx_q_b(const float * __restrict__ qr, const float * __restrict__ qn, float * __restrict__ qo,
                                                int nh, float eps, RopeP rp, QsaBTab qt) {

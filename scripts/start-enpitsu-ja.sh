@@ -29,6 +29,11 @@ fi
 exec docker run -d --rm --name ruby-merge-test -p 127.0.0.1:18083:8080 -p 127.0.0.1:18081:8080 \
     "${cache_args[@]}" --device=/dev/kfd --device="$mi50" \
     -v "$models:/models:ro" -v "$PWD/build/bin/g9-server:/usr/local/bin/g9-server:ro" \
+    -e G9_MTP_BUDGET=1 -e G9_MTP_BUDGET_PAIR=1 -e G9_MTP_BUDGET_ROWS=16 -e G9_MTP_BUDGET_OVERLAP=1 \
+    -e G9_MTP_BUDGET_COST="${G9_MTP_BUDGET_COST:-1}" -e G9_MTP_DRAFT_BATCH=1 -e G9_MTP_TOPK_BATCH=1 \
+    -e G9_QWEN4_VERIFY8_GDN=1 -e G9_QWEN4_MOE_DOWN_VERIFY8=1 -e G9_HC_UH=2 -e G9_HC_FN=3 -e G9_GU_G=2 \
+    -e G9_QWEN4_Q8_VERIFY_WIDE=1 -e G9_QWEN4_Q6_VERIFY_TILE=1 -e G9_QWEN4_VERIFY_GROUPS=1 \
+    -e G9_QWEN4_VERIFY_HC=1 -e G9_QWEN4_VERIFY_PLE=1 -e G9_QWEN4_VERIFY_COMMIT=1 -e G9_QWEN4_VERIFY_KV_SHARE=1 \
     -e G9_PLE="/models/$ple" -e G9_LOOKUP=0 -e G9_SPEC_ADAPT=0 -e G9_PCHUNK=2048 \
     -e G9_QWEN4_K_MOE_GATE_UP_SHARE=1 -e G9_QWEN4_K_MOE_Q6_DOWN_V4=1 \
     -e G9_QWEN4_K_MOE_FUSE=1 -e G9_QWEN4_K_MOE_FFN=1 -e G9_QWEN4_K_MOE_V4_SLOAD=1 \
@@ -38,5 +43,5 @@ exec docker run -d --rm --name ruby-merge-test -p 127.0.0.1:18083:8080 -p 127.0.
     -e G9_ATTENTION_LORA_QKV_FUSE=1 -e G9_ATTENTION_LORA_SSM_OUT_FUSE=1 \
     -e G9_VISION_GPU=1 -e G9_VISION_FA72=1 \
     "$G9_IMAGE" g9-server "/models/$target" --host 0.0.0.0 --port 8080 \
-    --slots 2 --ctx 24576 --mtp 4 --mtp-file "/models/$mtp" --kv f16 \
+    --slots 4 --ctx 24576 --mtp 4 --mtp-file "/models/$mtp" --kv q8_0 \
     --alias Qwen4-35B-A3B-Enpitsu-JA --mmproj "/models/$vision"

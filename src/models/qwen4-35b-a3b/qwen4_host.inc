@@ -21,6 +21,7 @@ static bool q4_hc_b() { static const bool on = !getenv("G9_HC_B") || atoi(getenv
 static bool q4_cols() { static const bool v = !getenv("G9_VERIFY_B") || atoi(getenv("G9_VERIFY_B")) != 0; return v || g_q4_slots; }
 static int q4_hc_dm() { static const int m = getenv("G9_HC_DM") ? std::max(1, std::min(4, atoi(getenv("G9_HC_DM")))) : 3; return m; }
 
+#include "qwen4_verify16_hc.inc"
 #include "qwen4_hc_bf16.inc"
 #include "qwen4_hc_q8_up_share.inc"
 
@@ -60,11 +61,11 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
             if (!rs_hc_f(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg, R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo, st_))
             k_q4_hcf<3><<<dim3((unsigned) Wd.L.n_rg * 12), 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg,
                 R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo);
-        } else if (q4_cols() && nt > 1 && nt <= 8 && m == 3 && q4_hc_b()) {
+        } else if (q4_cols() && nt > 1 && nt <= VerifyBatch::max_rows && m == 3 && q4_hc_b()) {
             // q4-slotsmax: the down half for all B columns at once (k_hc_norm_b + k_hc_down_b, qwen4_slots.inc), then k_q4_hcup
             block_q8_1 * yqd = (block_q8_1 *) hgate_.p;   // [nt][hc][E / 32] q8_1 (hgate_ is the unfused path's; not used here)
             static const int fn = getenv("G9_HC_FN") ? atoi(getenv("G9_HC_FN")) : 3;   // most columns it takes: from 4 (two cards) or 5 the launches below are faster
-            if (nt <= fn && inject && !card_shared && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg == 5) {
+            if (nt <= 8 && nt <= fn && inject && !card_shared && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg == 5) {
 #define Q4_FN(N_) case N_: k_hcfn<N_><<<60, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, \
                     c.eps, (block_q8_1 *) q8b_.p, xo, qo); break;
                 if (!rs_hc_fn(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, c.eps,
@@ -79,6 +80,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
             const dim3 gdb((unsigned) Wd.L.n_rg, 12);
             if (nt <= 2) k_hc_down_b<3, 2><<<gdb, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, yqd, hl, ps, NL, nt);
             else if (nt <= 4) k_hc_down_b<3, 4><<<gdb, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, yqd, hl, ps, NL, nt);
+            else if (nt > 8) q4_hc_down_wide(Wd, yqd, hl, ps, NL, nt, st_);
             else k_hc_down_b<3, 8><<<gdb, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, yqd, hl, ps, NL, nt);
             // the up half stays k_q4_hcup (its C columns a block: grid (E / 64, nz) keeps the CUs busy; one block for all
             // columns was 40 us a mixer at B = 8 against 27)
@@ -285,6 +287,9 @@ void Qwen35::ple_gather() {
     q4_table_us += (int64_t) (ms * 1e3);
     q4_ht.ms += ms; q4_ht.mx = std::max(q4_ht.mx, ms); ++q4_ht.calls; q4_ht.toks += n;
     ple_n_ = 0; ple_B_ = 0;
+    // Each upload replaces the activations at this address, including
+    // consecutive per-slot gathers when packed PLE is disabled.
+    if (q8_src_ == pemb_.as<float>()) q8_src_ = nullptr;
     float * pin = q4_stage(1, n);   // the embedding upload of this token / chunk (queued first) has to be done
     if (pin) {
         memcpy(pin, prow_.data(), (size_t) n * E * 4);
@@ -613,6 +618,9 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
 
 #include "qwen4_moe_v4_sload_short.inc"
 #include "qwen4_moe_v4_sload.inc"
+#include "qwen4_moe_down_verify8.inc"
+#include "qwen4_moe_verify16.inc"
+#include "qwen4_verify_groups.inc"
 
 // qwen4 MoE FFN for nt <= mv_cols_ (decode, forward_n) in 3 launches: router + route (k_q4_router), k_q4_gu (experts +
 // shared gate / up / SwiGLU -> q8_1), k_q4_down (experts + shared down + weighted sum -> t_). G9_MOE_FUSE=0: layer_moe's
@@ -657,7 +665,8 @@ bool Qwen35::q4_moe(int il, int nt) {
         // decode_batch B > 1: k_q4_router_b reads the router weights once for all columns (G9_ROUTER_B=0: k_q4_router)
         static const bool rb = !getenv("G9_ROUTER_B") || atoi(getenv("G9_ROUTER_B")) != 0;
         const int nrb = (NE + (ws ? 1 : 0) + 3) / 4;
-        if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8)
+        // The shared-card packed path must not wait for grid-wide residency.
+        if (rb && !o_.reader && !(card_shared && verify_budget_overlap()) && q4_cols() && nt > 1 && (nt <= 8 || q4_verify16_rows(nt)))
             k_q4_router_b<<<nrb + nt, 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K, c.expert_weights_scale, ws,
                                                      ids, wts, sg, nrb, nt);
         else
@@ -694,11 +703,18 @@ bool Qwen35::q4_moe(int il, int nt) {
     // G9_GU_G = shared-expert tokens a block (default 2), 0: k_q4_gu
     static const int gug = getenv("G9_GU_G") ? atoi(getenv("G9_GU_G")) : 2;
     static const int gmin = getenv("G9_GU_GMIN") ? atoi(getenv("G9_GU_GMIN")) : 8;   // from B = gmin (B = 2 / 4 lose 4 / 1 %)
+    if (g_q4_slots && !verify_banks_.empty() && s8 && !e8 &&
+        try_q4_verify_groups(nt, NE, gug, gmin, mlog_, Wg, Wu, Wd, Sg, Su, Sd, ids, wts, sg, y8, hq, shq,
+                             mdn_.as<float>(), msh_.as<float>(), out, st_)) return true;
     if (gug > 0 && q4_cols() && nt >= std::max(2, gmin) && nt <= 8 && !e8)
         q4_gu_g(tg, s8, Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, K, y8, Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, F, hq, shq, nt, std::min(gug, 8), st_);
+    else if (gug > 0 && q4_verify16_rows(nt) && nt >= gmin && s8 && !e8)
+        q4_verify16_gu(tg, Wg, Wu, Sg, Su, ids, y8, hq, shq, nt, std::min(gug, 8), st_);
     else if (e8) Q4_GU(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
     else if (tg == GGML_TYPE_Q4_K) { if (s8) Q4_GU(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0); else Q4_GU(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K); }
     else { if (s8) Q4_GU(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0); else Q4_GU(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K); }
+    if (nt >= 8 && nt <= 16 && g_q4_slots && !verify_banks_.empty() && s8 && !e8 &&
+        try_q4_moe_down_verify8(nt, Wd, Sd, ids, wts, sg, hq, shq, mdn_.as<float>(), msh_.as<float>(), out, st_)) return true;
     if (e8) Q4_DN(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
     else if (td == GGML_TYPE_Q5_K) { if (s8) Q4_DN(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0); else Q4_DN(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K); }
     else { if (s8) Q4_DN(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0); else Q4_DN(GGML_TYPE_Q6_K, GGML_TYPE_Q5_K); }

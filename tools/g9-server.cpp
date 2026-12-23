@@ -29,6 +29,8 @@
 #include <nlohmann/json.hpp>
 #include "chat.h"
 #include "g9-server-gauge.h"
+#include "g9-server-verify-stats.h"
+#include "g9-server-verify-topk.h"
 #include "common.h"
 #include "gguf_file.h"
 #include "config.h"
@@ -126,6 +128,7 @@ struct TokLogprob {
     std::vector<std::pair<int32_t, float>> top;   // the most likely tokens, best first
 };
 struct GenOut {
+    VerifyStats verify_stats;
     std::vector<TokLogprob> lps;   // GenReq::logprobs >= 0: one a generated token
     std::string text, finish = "stop";
     std::string stop_word;   // the request's stop string that ended the reply, if one did
@@ -369,6 +372,7 @@ public:
     void set_slot_base(int b) { pf_off_ = b; }   // --cards: the slot ids of this card's gauges start at b
     Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax, int dev = 0)
         : image_cache_(path, n_ctx, kv_q8, mtp_d, mtp_file), mtp_d_(mtp_d), n_ctx_(n_ctx), bmax_(std::max(1, std::min(bmax, (int) Qwen35::BMAX))) {
+        mtp_cost_.configure(path);
         tx = std::make_unique<Text>(path);
         G9_CK(hipSetDevice(dev));   // the llama backend init leaves another card current when several are visible
         f_.open(path);
@@ -394,12 +398,13 @@ public:
         }
         // Opt in only on the tested single-card Qwen4 configuration, at any MTP depth of 2 or more (the shipped --mtp auto
         // is 4): the shared rounds cap each writer's drafts by the shared rows, the release scheduler keeps the configured
-        // depth for the reader, solo, paired and mixed workloads. Requested but off: the log says why.
+        // depth for the reader, solo, opt-out pairs and mixed workloads. Requested but off: the log says why.
         if (const char *budget = getenv("G9_MTP_BUDGET"); budget && atoi(budget) == 1) {
             std::string why;
             auto need = [&](bool ok, const char *what) { if (!ok) why += (why.empty() ? "" : ", ") + std::string(what); };
             need(sched_, "slot scheduling is off");
-            need(n_slots >= 3 && n_slots <= VerifyBatch::max_slots, "it needs 3 or 4 slots");
+            need(n_slots >= verify_budget_min_writers() && n_slots <= VerifyBatch::max_slots,
+                 verify_budget_pair() ? "it needs 2 to 4 slots" : "it needs 3 or 4 slots");
             need(bmax_ >= n_slots, "--batch-max is below the slot count");
             need(mtp_d_ >= 2, "it needs MTP at depth 2 or more");
             need(kv_q8, "it needs --kv q8_0");
@@ -411,8 +416,8 @@ public:
             need(!getenv("G9_WARMUP") || atoi(getenv("G9_WARMUP")), "G9_WARMUP=0");
             if (why.empty() && !m_->enable_verify_batch()) why = "the model has no batched verify here";
             budget_ = why.empty();
-            if (budget_) fprintf(stderr, "g9-server: writer budget on (G9_MTP_BUDGET=1): 3 or 4 writers share %d verify rows, MTP depth %d otherwise\n",
-                                 VerifyBatch::max_rows, mtp_d_);
+            if (budget_) fprintf(stderr, "g9-server: writer budget on (G9_MTP_BUDGET=1): %s writers share %d verify rows, MTP depth %d otherwise\n",
+                                 verify_budget_pair() ? "2 to 4" : "3 or 4", verify_budget_rows(), mtp_d_);
             else fprintf(stderr, "g9-server: writer budget requested (G9_MTP_BUDGET=1) but off: %s\n", why.c_str());
         }
         const int nv = std::max(1, 4 / n_slots);   // checkpoints a slot kept in VRAM (~160 MB each); the rest go to host RAM
@@ -1120,7 +1125,8 @@ private:
     }
     // after the verify of y, d[0 .. D): how many drafts hold, the next token, the commit. col: verify_batch's first column
     // of the slot (-1: a forward_n)
-    void settle(int s, const std::vector<int32_t> & d, int D, int32_t md0, int ng, int col, int *deferred = nullptr) {
+    void settle(int s, const std::vector<int32_t> & d, int D, int32_t md0, int ng, int col, int *deferred = nullptr, int packed_rows = 0,
+                const VerifyTopK *topk = nullptr) {
         Slot & S = S_[s];
         GenOut & out = S.job->out;
         SpecCtl & ctl = S.ctl;
@@ -1132,7 +1138,8 @@ private:
         int a = 0;
         int32_t nxt = -1;
         if (S.mode == 1) {
-            m.topk_rows(L0, V, D + 1, 1, ys.data(), vs.data());
+            if (!topk || !topk->copy(c0, D + 1, 1, ys.data(), vs.data()))
+                m.topk_rows(L0, V, D + 1, 1, ys.data(), vs.data());
             const float * L = L0;
             for (; a < D; ++a) {
                 ys[a] = constrain(S, ys[a], L + (size_t) a * V);
@@ -1146,7 +1153,8 @@ private:
             std::vector<int32_t> ki((size_t) (D + 1) * K);
             std::vector<float> kv((size_t) (D + 1) * K), lg;
             const float * L = L0;
-            if (K) m.topk_rows(L, V, D + 1, K, ki.data(), kv.data());
+            if (K && (!topk || !topk->copy(c0, D + 1, K, ki.data(), kv.data())))
+                m.topk_rows(L, V, D + 1, K, ki.data(), kv.data());
             auto target = [&](int r) {
                 const float * row = L + (size_t) r * V;
                 int32_t t;
@@ -1181,6 +1189,7 @@ private:
         for (int k = 0; k < a; ++k) S.cur.push_back(d[k]);
         if (!S.keep_pairs) S.mtp_n = sched_ ? S.cur.size() - a : S.cur.size();
         ++out.cycles; out.accepted += acc;
+        if (budget_) out.verify_stats.record(D, acc, packed_rows, rd_slot_ >= 0);
         S.y = nxt;
         if (S.keep_pairs) {   // appended to the slot's own rows
             const size_t HW = m.h_width();
@@ -1238,6 +1247,8 @@ private:
     };
 
     using Proposals = std::array<Proposal, VerifyBatch::max_slots>;
+#include "g9-server-mtp-draft.inc"
+#include "g9-server-mtp-cost.inc"
     void propose_group(const std::vector<int> &active, Proposals &result) {
         Qwen35 &m = *m_;
         constexpr int N = VerifyBatch::max_slots;
@@ -1270,6 +1281,7 @@ private:
         }
         for (int d = 0; d < mtp_d_; ++d) {
             int count = 0;
+            if (!prepare_draft_batch(active, result, d, more, index, count))
             for (int i = 0; i < n; ++i) {
                 if (!more[i]) continue;
                 Slot &s = S_[active[i]];
@@ -1311,7 +1323,7 @@ private:
             // any spare target columns for lanes likely to accept an extra token.
             if (!d) {
                 limit.fill(1);
-                for (int left = VerifyBatch::max_rows - 2*n; left > 0; --left) {
+                for (int left = verify_budget_rows() - 2*n; left > 0; --left) {
                     int best = -1;
                     float score = -1.f;
                     for (int i=0; i<n; ++i) {
@@ -1319,7 +1331,7 @@ private:
                         const int want = result[i].ng ? result[i].ng : more[i] ? ctl.mtp_depth() : 1;
                         // a long match the head agrees with: the likeliest lane to keep its extra rows
                         const float rate = copied[i] ? 1.0f : result[i].ng ? ctl.gng : ctl.a0;
-                        if (want > limit[i] && rate / limit[i] > score) {
+                        if (can_extend_draft(want, limit[i], VerifyBatch::max_drafts) && rate / limit[i] > score) {
                             best = i;
                             score = rate / limit[i];
                         }
@@ -1327,6 +1339,7 @@ private:
                     if (best < 0) break;
                     ++limit[best];
                 }
+                mtp_cost_.plan(active, S_, result, more, limit);
                 for (int i=0; i<n; ++i) {
                     auto &p = result[i];
                     if (p.ng) p.ng = p.depth = std::min(p.ng, limit[i]);
@@ -1336,10 +1349,12 @@ private:
         }
     }
 
+#include "g9-server-mtp-overlap.inc"
+
     // Every active writer must be eligible. Never select a subset of the batch.
     bool budget_writers(const std::vector<int> &active, size_t drafting) const {
-        if (!budget_ || in_chunk_ || rd_slot_ >= 0 || active.size() != drafting ||
-            active.size() < 3 || active.size() > VerifyBatch::max_slots) return false;
+        if (!budget_ || in_chunk_ || !budget_reader_ok(active) || active.size() != drafting ||
+            active.size() < (size_t)verify_budget_min_writers() || active.size() > VerifyBatch::max_slots) return false;
         for (int s : active) {
             const auto &S = S_[s];
             if (S.job->r.sp.penalties() || S.job->r.grammar || !S.job->r.imgs.empty() || S.keep_pairs || !S.ctl.mtp_first() ||
@@ -1353,28 +1368,33 @@ private:
         stash();
         for (int s : active)
             if (S_[s].pt.size() > Qwen35::NMAX) feed_pairs(s, Qwen35::NMAX);
-        VerifyBatch batch;
+        VerifyBatch batch(verify_budget_rows());
         Proposals proposals;
+        mtp_cost_.begin(rd_slot_, active.size());
         propose_group(active, proposals);
         for (int s : active) {
             const auto &p = proposals[batch.count];
             batch.add(s, S_[s].y, p.drafts.data(), p.depth);
         }
         m.forward_verify(batch);
+        VerifyTopK winners;
+        const auto *topk = winners.prepare(m, batch, S_);
         std::array<int,VerifyBatch::max_slots> keep{};
         for (int i=0; i<batch.count; ++i) {
             const auto &l = batch.lanes[i];
             const auto &p = proposals[i];
             // Reuse the release token sampler, logprob reporting, stop handling and pending-pair bookkeeping.
             std::vector<int32_t> d(p.drafts.begin(), p.drafts.begin()+p.depth);
-            settle(l.slot, d, p.depth, p.md0, p.ng, l.first, &keep[i]);
+            settle(l.slot, d, p.depth, p.md0, p.ng, l.first, &keep[i], batch.rows, topk);
         }
         m.commit_verify(keep.data());
+        mtp_cost_.observe(batch, S_, keep);
+        report_budget_overlap(batch);
     }
 
     // pairs still in the model's h rows to their slot's own buffer: before any model call for another slot
     void stash(int except = -1) {
-        for (int s = 0; s < (int) S_.size(); ++s) if (s != except && S_[s].in_model) own(S_[s]);
+        for (int s = 0; s < (int) S_.size(); ++s) if (s != except && s != rd_slot_ && S_[s].in_model) own(S_[s]);
     }
     void own(Slot & S, Qwen35 * on = nullptr) {   // on: the model the slot is on (null: m_)
         Qwen35 & m = on ? *on : *m_;
@@ -3735,6 +3755,7 @@ int main(int argc, char ** argv) {
         auto timings = [](const GenOut & o) {
             json t = {{"prompt_n", o.n_prompt - o.n_reused}, {"cache_n", o.n_reused}, {"prompt_ms", o.t_prompt * 1e3},
                       {"predicted_n", o.n_gen}, {"predicted_ms", o.t_gen * 1e3}, {"predicted_per_second", o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0}};
+            o.verify_stats.append(t);
             if (o.cycles) t["draft_accepted_per_cycle"] = (double) o.accepted / o.cycles;
             if (o.img_rows) { t["image_rows"] = o.img_rows; t["image_rows_reused"] = o.img_rows_reused; t["image_encoder_cache_hits"] = o.enc_hits; }
             return t;

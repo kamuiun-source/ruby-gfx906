@@ -1,3 +1,6 @@
+#include "qwen4_k_groups.inc"
+#include "qwen4_k_router_b.inc"
+
 static bool q4_k_ffn_enabled() {
     static const bool enabled = [] {
         const char * value = getenv("G9_QWEN4_K_MOE_FFN");
@@ -40,12 +43,17 @@ bool Qwen35::q4_k_ffn(int il, int nt, const DevMat & gate, const DevMat & up, co
         return tune_get(TUNE_IDS_S, mat.L.type, mat.L.N, mat.L.K) > 0;
     };
     if (tuned(gate) || tuned(down)) return false;
-    if (!try_q4_k_moe_router(mroute_arrivals_, nt, mv_cols_, c_, gate, up, down, router,
+    if (!try_q4_k_router_b(mroute_arrivals_, nt, c_, o_.reader, router, shared_router, x,
+            mlog_.as<float>(), ids, weights, shared_gate, st_) &&
+        !try_q4_k_moe_router(mroute_arrivals_, nt, mv_cols_, c_, gate, up, down, router,
             shared_router, x, q8_.p, nullptr, mlog_.as<float>(), ids, weights, shared_gate, st_)) {
         k_router_f32<<<dim3(64, nt), 256, 0, st_>>>(router, x, 2048, 256, mlog_.as<float>());
         k_moe_route2<<<nt, 256, 0, st_>>>(mlog_.as<float>(), 256, 8, c_.expert_weights_scale,
             shared_router, x, 2048, ids, weights, shared_gate);
     }
+    if (g_q4_slots && !verify_banks_.empty() &&
+        try_q4_k_groups(nt, c_.n_expert, mlog_, mdn_, gate, up, down, sg, su, sd, ids, weights, shared_gate,
+                        q8_.p, mhq_.p, q8b_.p, t_.as<float>(), st_)) return true;
     qwen4_k_gate_up(gate, up, ids, sg, su, q8_.p, mhq_.p, q8b_.p, nt, 3, st_);
     qwen4_k_down_sum(down, ids, weights, shared_gate, sd, mhq_.p, q8b_.p, t_.as<float>(),
                      nt, down_waves, st_);

@@ -1,5 +1,7 @@
 // Share the v2.1 slot kernels for the target trunk. A recurrent verify uses
 // forward_n's tentative gates, because the siblings may commit different counts.
+#include "mv_qwen4_verify16.h"
+
 namespace {
 class VerifyView {
     DevBuf &buf;
@@ -23,6 +25,9 @@ public:
     ~VerifySwap() { if (swap_) std::swap(a, b); }
 };
 }
+
+#include "qwen4_verify8_gdn.inc"
+#include "qwen4_verify_ple.inc"
 
 bool Qwen35::q4_project_qkvz(const DevMat *w, int rows) {
     if (!w || qkv_.n < (size_t)rows * w->L.N * sizeof(float)) return false;
@@ -51,11 +56,13 @@ const float * Qwen35::project_drafts(float *hidden, int count) {
     return output;
 }
 
+#include "qwen4_verify_row_gdn.inc"
+
 bool Qwen35::enable_verify_batch() {
     if (comm_ || rs_ || dfl_ || !c_.qwen4 || split_ || ts_ || kvh_ || !mtp_on_ || park_.size() < 2 || park_.size() > VerifyBatch::max_slots) return false;
     if (!verify_banks_.empty()) return true;
-    static_assert(VerifyBatch::max_rows <= BMAX, "one batch must fit the native buffers");
     const int original = slot_;
+    verify_row_gdn_ = q4_row_gdn_eligible();
     verify_banks_.resize(park_.size());
     // Slot zero can use the native forward_n scratch and its existing commit table.
     for (size_t s = 1; s < verify_banks_.size(); ++s) {
@@ -73,12 +80,23 @@ bool Qwen35::enable_verify_batch() {
 void Qwen35::forward_verify(const VerifyBatch &batch) {
     if (batch.count < 2 || batch.count > (int)verify_banks_.size() || verify_pending_.count || last_n_)
         throw std::logic_error("invalid verify transaction");
+    if (batch.rows <= 0 || batch.rows > VerifyBatch::max_rows || batch.rows > mnb_ ||
+        logits_.n < (size_t)batch.rows * c_.n_vocab * sizeof(float))
+        throw std::logic_error("speculative batch exceeds the native buffers");
+    int covered = 0;
+    unsigned seen = 0;
     for (int i = 0; i < batch.count; ++i) {
         const auto &lane = batch.lanes[i];
-        if ((size_t)lane.slot >= verify_banks_.size() || st_np(lane.slot) + lane.width > o_.n_ctx)
+        if ((size_t)lane.slot >= verify_banks_.size() || (seen & (1u << lane.slot)) ||
+            lane.first != covered || lane.width < 2 || lane.width > VerifyBatch::max_drafts + 1 ||
+            st_np(lane.slot) + lane.width > o_.n_ctx)
             throw std::invalid_argument("invalid verify lane");
+        seen |= 1u << lane.slot;
+        covered += lane.width;
     }
+    if (covered != batch.rows) throw std::invalid_argument("invalid verify row count");
     const int original = slot_, rows = batch.rows, E = c_.n_embd, HW = h_width();
+    MvVerify16Scope verify_scope(rows);
     for (int i = 0; i < rows; ++i) {
         const auto tok = batch.tokens[i];
         if (tok < 0 || tok >= c_.n_vocab) throw std::invalid_argument("invalid verifier input token");
@@ -97,14 +115,14 @@ void Qwen35::forward_verify(const VerifyBatch &batch) {
         SlotKernels() { g_q4_slots = true; }
         ~SlotKernels() { g_q4_slots = old; }
     } kernels;
-    HcCols cols(mv_cols_, BMAX), hc(hcc_, q4_hc_cv());
+    HcCols cols(mv_cols_, std::max((int)BMAX, rows)), hc(hcc_, q4_hc_cv());
     q4_embed(hrow_.data(), rows);
     const float *pending = nullptr;
     for (int il = 0; il < c_.n_layer; ++il) {
         if (il == c_.ple_layer) {
             if (pending) hc_post(rows);
             pending = nullptr;
-            for (int i = 0; i < batch.count; ++i) {
+            if (!q4_verify_ple(batch)) for (int i = 0; i < batch.count; ++i) {
                 const auto &l = batch.lanes[i];
                 use_slot(l.slot);
                 const size_t offset = (size_t)l.first * HW * sizeof(float);
@@ -119,7 +137,8 @@ void Qwen35::forward_verify(const VerifyBatch &batch) {
             static const bool merged = !getenv("G9_QKVZ_N") || atoi(getenv("G9_QKVZ_N")) != 0;
             const bool joint = merged && w && qkvs_per_ >= (size_t)NMAX * w->L.N && q4_project_qkvz(w, rows);
             const DevMat &out = M(L(il, "ssm_out.weight"));
-            for (int i = 0; i < batch.count; ++i) {
+            const bool batched = joint ? q4_verify8_gdn(il, batch, w->L.N) : q4_verify_row_gdn(il, batch);
+            if (!batched) for (int i = 0; i < batch.count; ++i) {
                 const auto &l = batch.lanes[i];
                 use_slot(l.slot);
                 auto &bank = verify_banks_[l.slot];
@@ -150,6 +169,7 @@ void Qwen35::forward_verify(const VerifyBatch &batch) {
 void Qwen35::commit_verify(const int *keep) {
     if (!verify_pending_.count) throw std::logic_error("no pending verifier transaction");
     verify_pending_.check_commits(keep);
+    if (q4_commit_packed(keep)) return;
     const int original = slot_;
     for (int i = 0; i < verify_pending_.count; ++i) {
         const auto &l = verify_pending_.lanes[i];

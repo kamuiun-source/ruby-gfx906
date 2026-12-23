@@ -11,13 +11,14 @@ int main() {
         try { f(); } catch (const std::invalid_argument &) { return true; }
         return false;
     };
+    for (int budget : {8, 12, 16}) {
     int cases = 0, overflow = 0;
     for (int n = 2; n <= 4; ++n) for (int reverse : {0,1}) {
         // Each lane has 2+3+4 combinations of proposal and committed length.
         int limit = 1;
         for (int i=0; i<n; ++i) limit *= 9;
         for (int code=0; code<limit; ++code) {
-            VerifyBatch b;
+            VerifyBatch b(budget);
             Counts keep{}, depth{};
             int remaining = code, rows = 0;
             for (int i=0; i<n; ++i) {
@@ -27,7 +28,7 @@ int main() {
                 depth[s] = option < 2 ? 1 : option < 5 ? 2 : 3;
                 keep[i] = 1 + option - (option < 2 ? 0 : option < 5 ? 2 : 5);
                 const int32_t drafts[] = {100*s+1,100*s+2,100*s+3};
-                if (rows+depth[s]+1 > VerifyBatch::max_rows) {
+                if (rows+depth[s]+1 > budget) {
                     assert(rejects([&]{ b.add(s, 100*s, drafts, depth[s]); }));
                     assert(b.count == i && b.rows == rows);
                     ++overflow;
@@ -55,7 +56,9 @@ int main() {
             ++cases;
         }
     }
-    assert(cases + overflow == 14742 && overflow > 0);
+    assert(cases + overflow == 14742 && (overflow > 0) == (budget < 16));
+    }
+    assert(rejects([] { VerifyBatch invalid(9); }));
     VerifyBatch b;
     const int32_t t[] = {1};
     assert(rejects([&]{ b.add(-1, 0, t, 1); }));

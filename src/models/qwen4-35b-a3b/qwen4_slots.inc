@@ -281,9 +281,12 @@ static __device__ __forceinline__ void kq_sbw(const uint32_t (&w)[W], const int 
     } else acc += q4k_blk<T, W, 0>(w, yb, ysum);
 }
 
-template <ggml_type TG, ggml_type TS, int NTM>
+#include "qwen4_moe_verify16_device.inc"
+#include "qwen4_verify_groups_device.inc"
+
+template <ggml_type TG, ggml_type TS, int NTM, bool wide = false, typename Index = int>
 __global__ void __launch_bounds__(512) k_q4_gu_g(const uint8_t * __restrict__ Wg, const uint8_t * __restrict__ Wu, size_t mat_bytes, size_t rg_bytes,
-        const int * __restrict__ ids, int nz, int K, const block_q8_1 * __restrict__ y, const uint8_t * __restrict__ Sg, const uint8_t * __restrict__ Su,
+        const Index * __restrict__ ids, int nz, int K, const block_q8_1 * __restrict__ y, const uint8_t * __restrict__ Sg, const uint8_t * __restrict__ Su,
         size_t srg_bytes, int F, block_q8_1 * __restrict__ hq, block_q8_1 * __restrict__ shq, int nt, int sh) {
     constexpr int NB = Q4_E / 32;   // q8_1 blocks of one token's input
     __shared__ int yi[NTM * NB * 9], ysum[NTM * NB], ys16[NTM * NB * 2];
@@ -293,8 +296,12 @@ __global__ void __launch_bounds__(512) k_q4_gu_g(const uint8_t * __restrict__ Wg
     const bool shx = z >= nz;
     const int e = shx ? -1 : ids[z];
     if (shx) { if ((z - nz) % sh) return; }
+    else if constexpr (wide) {
+        static_assert(NTM == 8, "wide verification groups eight expert occurrences");
+        if (!q4_verify_gu_list(ids, nz, z, e, lst, nl)) return;
+    }
     else for (int q = 0; q < z; ++q) if (ids[q] == e) return;   // not the expert's first row: that block runs this one
-    if (tid == 0) {
+    if ((!wide || shx) && tid == 0) {
         int n = 0;
         if (shx) { for (int t = z - nz; t < nt && t < z - nz + sh && n < NTM; ++t) lst[n++] = t; }
         else for (int q = z; q < nz && n < NTM; ++q) if (ids[q] == e) lst[n++] = q;

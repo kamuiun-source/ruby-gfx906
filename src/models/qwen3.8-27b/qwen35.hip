@@ -752,13 +752,19 @@ __global__ void __launch_bounds__(512) k_gdn_head_nb(int nt, const block_q8_1 * 
 //   qs / ks [nt][Hk][SV] (normalised q, k), vs [nt][H][SV], gs [nt][H][2] (g, beta), so [nt][H][SV] (scaled output)
 // pre: block (h, tk) runs steps 1-3 of k_gdn_head_n for token tk (the conv window comes from qkv rows tk - KC + 1 ..
 // tk, or the stored window before row 0); block (h, nt - 1) also writes the new window to sout.
-template <int SV, int BF>
+#include "qwen4_verify8_gdn.h"
+template <int SV, int BF, bool Batch = false>
 __global__ void __launch_bounds__(512) k_gdn_pf_pre(int nt, const block_q8_1 * __restrict__ xq, const float * __restrict__ xf,
         const uint8_t * __restrict__ wa, const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt,
-        const float * __restrict__ sa, const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin,
+        const float * __restrict__ sa, const float * __restrict__ qkv, int conv_dim, std::conditional_t<Batch, GdnVerify8, const float *> window,
         const float * __restrict__ cw, int KC, int key_dim, float * __restrict__ qs, float * __restrict__ ks, float * __restrict__ vs,
         float * __restrict__ gs, int Hk, int H, float eps, float * __restrict__ sout, int64_t qst = 0) {   // qst: floats between qkv rows (0: conv_dim); sout null: the window is not saved
     if (qst == 0) qst = conv_dim;
+    const float * __restrict__ sin;
+    if constexpr (Batch) {
+        if ((int)blockIdx.y >= window.lanes[blockIdx.z].width) return;
+        sin = window.pre(xq, xf, nbE, qkv, qst, conv_dim, key_dim, qs, ks, vs, gs);
+    } else sin = window;
     __shared__ float sq[SV], sk[SV], red[16];
     const int t = threadIdx.x, h = blockIdx.x, tk = blockIdx.y, hk = h % Hk, wv = t / 64;
     const int part = t / SV, j = t % SV;
@@ -1085,10 +1091,13 @@ static __device__ __forceinline__ float row16_sum(float v) {
 // columns y * TB / 16 .. + TB / 16 of head h with k_gdn_pf_scan's lanes and sum order. k, q, v, g come in chunks of TC
 // tokens through LDS, the next chunk loaded into registers while this one runs (the one-step register prefetch left
 // a global load's latency in every step of the serial loop)
-template <int SV, int TB, int TC, bool DPP>   // DPP: row16_sum for the two 16-lane sums
-__global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict__ S, const float * __restrict__ qs,
+template <int SV, int TB, int TC, bool DPP, bool Batch = false>   // DPP: row16_sum for the two 16-lane sums
+__global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, std::conditional_t<Batch, GdnVerify8, float *> state, const float * __restrict__ qs,
         const float * __restrict__ ks, const float * __restrict__ vs, const float * __restrict__ gs, float * __restrict__ so,
         int Hk, int H, float scale, bool save = true) {   // save false: S stays (a draft check; k_gdn_commit advances it)
+    float * __restrict__ S;
+    if constexpr (Batch) S = state.scan(nt, qs, ks, vs, gs, so, Hk * SV, H * SV);
+    else S = state;
     constexpr int LPC = 16, RPL = SV / LPC, CPP = TB / LPC, NKQ = TC * SV / TB;
     static_assert(TC * SV % TB == 0 && TC * CPP <= TB && 2 * TC <= TB && LPC == 16, "scan_c staging");
     __shared__ float lk[TC][SV], lq[TC][SV], lv[TC][CPP], lg[TC][2];
@@ -1144,7 +1153,7 @@ __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict
             if (lc == 0) so[((int64_t) (c0 + tt) * H + h) * SV + col] = at * scale;
         }
     }
-    if (!save) return;
+    if (Batch || !save) return;
     float * row = S + ((int64_t) h * SV + col) * SV;
 #pragma unroll
     for (int r = 0; r < RPL; ++r) row[r * LPC + lc] = m[r];
@@ -1187,7 +1196,7 @@ __global__ void __launch_bounds__(SV) k_gdn_pf_post(const float * __restrict__ s
 // decode() leave); conv state: shift in the saved qkv rows (read half pin, write half pout; one thread a channel).
 struct GdnCommitL { float * S; float * conv; const float * qkv; const float * ks; const float * vs; const float * gs; };
 template <int SV>
-__global__ void __launch_bounds__(512) k_gdn_commit(const GdnCommitL * __restrict__ Ls, int a, int conv_dim, int KC, int key_dim,
+__device__ __forceinline__ void gdn_commit_body(const GdnCommitL * __restrict__ Ls, int a, int conv_dim, int KC, int key_dim,
                                                     int64_t half, int pin, int pout, int Hk, int H, int64_t qst) {
     constexpr int LPC = 16, RPL = SV / LPC, CPP = 512 / LPC, NP = SV / CPP;
     const GdnCommitL Lr = Ls[blockIdx.y];
@@ -1231,6 +1240,8 @@ __global__ void __launch_bounds__(512) k_gdn_commit(const GdnCommitL * __restric
         }
     }
 }
+
+#include "../qwen4-35b-a3b/qwen4_verify_commit.inc"
 
 struct RopeP { float theta_scale; int n_dims; int sec[4]; };
 
@@ -2522,7 +2533,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                     ok ? std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() : pemb_t_->nbytes / 1e9);
         }
     }
-    q4_output_lora_ = load_q4_output_lora(f, c, NMAX);
+    q4_output_lora_ = load_q4_output_lora(f, c, std::max((int)NMAX, verify_budget_rows()));
     q4_load_attention_lora();
     const int hd = c.head_dim;
     kvq8_ = o.kv_q8 || (getenv("G9_KV") && !strcmp(getenv("G9_KV"), "q8_0"));
@@ -2583,7 +2594,8 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                     o.prefill_chunk, pm_, fr >> 20, fixed >> 20, row + mrow, reserve_mb);
     }
     if (pm_ > 0) gemm_ = std::make_unique<Gemm>(st_, o.reader);
-    const size_t NB = std::max<size_t>(std::max<size_t>(NM, BMAX), pm_);   // rows of the token-row buffers
+    const size_t verify_cap = std::max<size_t>(std::max<size_t>(NM, BMAX), c.qwen4 ? verify_budget_rows() : 0);
+    const size_t NB = std::max<size_t>(verify_cap, pm_);   // rows of the token-row buffers
     xres_[0].alloc(NB * E * 4); xres_[1].alloc(NB * E * 4); xn_.alloc(NB * E * 4); t_.alloc(NB * E * 4);
     const int64_t QK = std::max<int64_t>({(int64_t) F, 2 * (int64_t) E, c.qwen4 ? (int64_t) c.hcw() : 0});   // qwen4: the mixers' K = hc E
     q8_.alloc(NB * q8_bytes(QK) + 64);
@@ -2612,7 +2624,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         mrow_.alloc(((size_t) 7 * mrows_max_ + NB * K + 4) * 4);   // + 4 counts (k_moe_group)   // row -> token, slot -> row, 3 item lists (<= 2 mrows_max_ ints each)
         moe_check_ = getenv("G9_MOE_CHECK") != nullptr;
     }
-    logits_.alloc(std::max<size_t>(NM, BMAX) * c.n_vocab * 4);
+    logits_.alloc(verify_cap * c.n_vocab * 4);
     const size_t HW = c.qwen4 ? c.hcw() : E;   // an MTP h row
     hbuf_.alloc(NB * HW * 4);
     if (pm_ > 0) gpf_.alloc((size_t) pm_ * (2 * c.key_dim() + 2 * c.ssm_v_heads * c.ssm_state + 2 * c.ssm_v_heads) * 4);   // GDN prefill q k v g out
@@ -2633,12 +2645,12 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     G9_CK(hipHostMalloc((void **) &tk_host_, 1024 * 4, direct_tk ? (hipHostMallocMapped | hipHostMallocCoherent) : hipHostMallocDefault));
     if (direct_tk) G9_CK(hipHostGetDevicePointer((void **) &tk_mapped_, tk_host_, 0));
     scores_.alloc((size_t) c.n_head * o.n_ctx * 4);
-    attn_part_.alloc((size_t) attn_nch() * std::max<size_t>(NM, BMAX) * c.n_head * (c.head_dim + 2) * 4);   // k_attn_split(q): <= attn_nch() chunks, NMAX tokens or BMAX batched columns
+    attn_part_.alloc((size_t) attn_nch() * verify_cap * c.n_head * (c.head_dim + 2) * 4);   // k_attn_split(q): <= attn_nch() chunks, NMAX tokens or BMAX batched columns
     attn_old_ = !kvq8_ && (getenv("G9_ATTN_OLD") != nullptr || c.head_dim != 256 || c.n_head / c.n_head_kv > 8);
     hrow_.resize(NB * E);
     if (c.qwen4) {
         const size_t HC = c.hc, NL = (size_t) (c.hc_rank + c.hc + 63) / 64 * 64;   // down_inject rows (v4: padded to 64)
-        hres_.alloc(NB * HW * 4); hxn_.alloc(NB * HW * 4); hli_.alloc(std::max<size_t>(NB, 16 * std::max<size_t>(NM, BMAX)) * NL * 4); hlo2_.alloc(NB * c.hc_rank * 4);   // hli_: <= 16 split-K partials of NMAX tokens
+        hres_.alloc(NB * HW * 4); hxn_.alloc(NB * HW * 4); hli_.alloc(std::max<size_t>(NB, 16 * verify_cap) * NL * 4); hlo2_.alloc(NB * c.hc_rank * 4);   // hli_: <= 16 split-K partials of NMAX tokens
         hgate_.alloc(NB * HW * 4); hinj_.alloc(2 * NB * HC * 4);   // 2 halves (q4_inj)
         if (c.ple_layer >= 0) {
             DevScope ds(owner(c.ple_layer));   // PLE buffers and its conv history: the PLE layer's card (not swapped)
@@ -4320,6 +4332,7 @@ void Qwen35::logits_to_host(float * out) const {
 #include "qwen4_qsa.inc"
 #include "qwen4_batch.inc"
 #include "qwen4_verify_batch.inc"
+#include "qwen4_mtp_draft_batch.inc"
 #include "qwen4_vision.inc"
 #include "qwen4_ple_checkpoint.inc"
 #include "qwen4_dflash.inc"
