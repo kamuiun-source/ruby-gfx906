@@ -1,0 +1,9 @@
+{
+  "skill": "image-analysis",
+  "stage": "main",
+  "profile": "composition-pose",
+  "source": "analyze_folder.staged_prompt",
+  "starts_with": "[image-analysis:composition+pose]\n",
+  "boundary": "\nHints:\n",
+  "revision": 1
+}

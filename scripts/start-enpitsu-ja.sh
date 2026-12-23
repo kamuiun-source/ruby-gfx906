@@ -18,13 +18,12 @@ for file in "$target" "$ple" "$mtp" "$vision"; do
 done
 [[ -x build/bin/g9-server ]] || { echo "Run bash scripts/build.sh g9-server first" >&2; exit 1; }
 mi50=$(readlink -e /dev/dri/by-path/pci-0000:03:00.0-render)
-# Share the mount validation and profile registry with the OpenCode client.
+# A missing or unavailable disk cache must not block ordinary inference.
 cache_args=()
-if [[ -f ../local-llm/opencode-preview/ruby_kv.py ]]; then
-    args=$(python3 ../local-llm/opencode-preview/ruby_kv.py --docker-args)
+if args=$(python3 scripts/ruby_kv.py --docker-args) && [[ -n "$args" ]]; then
     mapfile -t cache_args <<< "$args"
 else
-    echo 'No local-llm profile registry. Disk prefix cache disabled.' >&2
+    echo 'Disk prefix cache unavailable. Continuing without it.' >&2
 fi
 exec docker run -d --rm --name ruby-merge-test -p 127.0.0.1:18083:8080 -p 127.0.0.1:18081:8080 \
     "${cache_args[@]}" --device=/dev/kfd --device="$mi50" \
@@ -43,5 +42,5 @@ exec docker run -d --rm --name ruby-merge-test -p 127.0.0.1:18083:8080 -p 127.0.
     -e G9_ATTENTION_LORA_QKV_FUSE=1 -e G9_ATTENTION_LORA_SSM_OUT_FUSE=1 \
     -e G9_VISION_GPU=1 -e G9_VISION_FA72=1 \
     "$G9_IMAGE" g9-server "/models/$target" --host 0.0.0.0 --port 8080 \
-    --slots 4 --ctx 24576 --mtp 4 --mtp-file "/models/$mtp" --kv q8_0 \
+    --slots 4 --ctx 32768 --mtp 4 --mtp-file "/models/$mtp" --kv q8_0 \
     --alias Qwen4-35B-A3B-Enpitsu-JA --mmproj "/models/$vision"

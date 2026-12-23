@@ -1,9 +1,10 @@
 #pragma once
 #include <fstream>
 #include "g9-prefix-disk.h"
+#include "g9-opencode-prefix.h"
 
 struct ImageProfile {
-    std::string definition;
+    std::string definition, role;
     bool batch = false, system = false;
     int length = 0;
     bool prepare_only = false;
@@ -80,25 +81,50 @@ static void select_disk_prefix(const httplib::Request & rq, const json & msgs,
     if (!root || !*root) return;
     if (!images.empty()) {
         profile.length = image_prefix_length(rq, msgs, cp, tx, marker, tokens, images, profile);
-    } else if (rq.get_header_value("X-Ruby-Cache-Profile") == "system-tools" &&
-               !rq.has_header("X-Ruby-Skill") && !rq.has_header("X-Ruby-Stage")) {
+    } else if (oc_prefix::select(rq, profile.role)) {
         auto in = input;
         size_t i = 0;
         while (i < in.messages.size() && (in.messages[i].role == "system" || in.messages[i].role == "developer")) ++i;
         if ((!i && in.tools.empty()) || i == in.messages.size() || in.messages[i].role != "user") return;
-        in.messages.resize(i);
+        size_t fixed = 0;
+        if (!profile.role.empty()) {
+            std::string safe;
+            fixed = oc_prefix::boundary(msgs, cp, tx, tokens, &safe);
+            if (fixed < 1024 || fixed + 1 >= tokens.size()) {
+                oc_prefix::log(profile.role, "skip", "boundary", int(fixed), 0, clk::now());
+                return;
+            }
+            // Re-render without any variable system suffix or subsequent
+            // instructions. Templates must not hoist these into the prefix.
+            in.messages.clear();
+            in.messages.emplace_back();
+            in.messages.back().role = "system";
+            in.messages.back().content = safe + "probe";
+        } else in.messages.resize(i);
         in.messages.emplace_back();
         in.messages.back().role = "user";
         size_t n = tokens.size();
         for (auto probe : {"Alpha", "98765"}) {
             in.messages.back().content = probe;
-            const auto alt = tx.prompt_tokens(common_chat_templates_apply(tx.templates(), in));
-            n = std::mismatch(tokens.begin(), tokens.begin() + std::min(n, alt.size()), alt.begin()).first - tokens.begin();
+            try {
+                const auto alt = tx.prompt_tokens(common_chat_templates_apply(tx.templates(), in));
+                n = std::mismatch(tokens.begin(), tokens.begin() + std::min(n, alt.size()), alt.begin()).first - tokens.begin();
+            } catch (const std::exception &) {
+                if (!fixed) throw;
+                oc_prefix::log(profile.role, "skip", "template", 0, 0, clk::now());
+                return;
+            }
         }
+        if (fixed > n) {
+            oc_prefix::log(profile.role, "skip", "token-mismatch", int(n), 0, clk::now());
+            return;
+        }
+        if (fixed) n = fixed;
         if (n < 1024 || n + 1 >= tokens.size()) return;
         profile.system = true;
         profile.length = int(n);
         profile.definition = "system-tools-v1";
+        if (!profile.role.empty()) profile.definition += "/opencode/" + profile.role;
     }
     if (profile.length)
         profile.definition = json::array({profile.definition, common_chat_templates_source(tx.templates()),
@@ -116,9 +142,15 @@ public:
     bool prepare(Qwen35 & model, Slot & slot, const std::vector<int32_t> & tokens,
                  const ImageProfile & profile, Feed & feed, size_t & reused) {
         const int n = profile.length;
-        if (!n || identity.empty()) return false;
+        const auto &role = profile.role;
+        const auto started = clk::now();
+        auto skip = [&](const char *reason, size_t bytes = 0) {
+            if (!role.empty()) oc_prefix::log(role, "skip", reason, n, bytes, started);
+            return false;
+        };
+        if (!n || identity.empty()) return skip("identity");
         auto regions = model.image_prefix_regions(n);
-        if (regions.empty()) return false;
+        if (regions.empty()) return skip("regions");
         prefix_disk::Hash hash;
         hash.add(identity.data(), identity.size());
         hash.add(profile.definition.data(), profile.definition.size());
@@ -128,39 +160,61 @@ public:
             size += r.bytes;
             hash.add(&r.bytes, sizeof(r.bytes));
         }
-        if (size > (768ULL << 20)) return false;
+        if (size > oc_prefix::max_payload) return skip("size", size);
         const auto key = hash.finish();
-        const auto dir = std::filesystem::path(getenv("G9_IMAGE_CACHE_DIR")) /
-                         (profile.system ? "chat/system-tools" : profile.batch ?
-                             "image-analysis/composition-pose-batch" : "image-analysis/composition-pose");
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
-        if (ec) return false;
-        const auto space = std::filesystem::space(dir, ec);
-        if (ec) return false;
-        const auto path = dir / (key + ".kv");
-        // Keep multiple model/template combinations. Do not delete snapshots
-        // from other configurations or grow without bound on varying prompts.
-        if (!std::filesystem::exists(path, ec)) {
-            int count = 0;
-            for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
-                if (it->path().extension() == ".kv" && ++count >= 16) return false;
+        oc_prefix::Store store;
+        std::filesystem::path path;
+        std::filesystem::space_info space{};
+        if (!role.empty()) {
+            if (auto reason = store.open_cache(getenv("G9_IMAGE_CACHE_DIR"), role, identity))
+                return skip(reason, size);
+            path = store.path();
+            if (!store.exists()) {
+                if (auto reason = store.reserve(size)) return skip(reason, size);
+            }
+        } else {
+            const auto dir = std::filesystem::path(getenv("G9_IMAGE_CACHE_DIR")) /
+                             (profile.system ? "chat/system-tools" : profile.batch ?
+                                 "image-analysis/composition-pose-batch" : "image-analysis/composition-pose");
+            std::error_code ec;
+            std::filesystem::create_directories(dir, ec);
             if (ec) return false;
+            space = std::filesystem::space(dir, ec);
+            if (ec) return false;
+            path = dir / (key + ".kv");
+            // Keep multiple model/template combinations. Do not delete snapshots
+            // from other configurations or grow without bound on varying prompts.
+            if (!std::filesystem::exists(path, ec)) {
+                int count = 0;
+                for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+                    if (it->path().extension() == ".kv" && ++count >= 16) return false;
+                if (ec) return false;
+            }
         }
         slot.ck->clear();
         slot.cur.clear();
         model.reset();
         G9_CK(hipStreamSynchronize(model.stream()));
         auto before = clk::now();
-        const bool hit = prefix_disk::File().copy(path, regions, size, key, false);
-        if (hit) model.resume_image_prefix(tokens.data(), n);
+        const bool hit = (role.empty() || store.exists()) &&
+            prefix_disk::File().copy(path, regions, size, key, false, role.empty() ? nullptr : oc_prefix::verify);
+        if (hit) {
+            model.resume_image_prefix(tokens.data(), n);
+            if (!role.empty()) oc_prefix::log(role, "restore", "disk",
+                                              n, size, before);
+        }
         else {
             model.reset();
             feed(0, n);
             model.prepare_checkpoint();
             G9_CK(hipStreamSynchronize(model.stream()));
             before = clk::now();
-            if (space.available < size + (64ULL << 20) || !prefix_disk::File().copy(path, regions, size, key, true)) {
+            if (!role.empty()) {
+                const char *reason = store.exists() ? store.reserve(size) : nullptr;
+                if (!reason && !prefix_disk::File().copy(path, regions, size, key, true, oc_prefix::verify)) reason = "write";
+                if (reason) oc_prefix::log(role, "skip", reason, n, size, before);
+                else oc_prefix::log(role, "save", store.exists() ? "refresh" : "miss", n, size, before);
+            } else if (space.available < size + (64ULL << 20) || !prefix_disk::File().copy(path, regions, size, key, true)) {
                 fprintf(stderr, "image prefix save failed, using live prefill\n");
                 reused = 0;
                 if (profile.prepare_only) throw std::runtime_error("image prefix save failed");
@@ -168,7 +222,7 @@ public:
             }
         }
         reused = hit ? n : 0;
-        fprintf(stderr, "disk prefix %s: %d tokens, %zu bytes, %.1f ms, %s\n",
+        if (role.empty()) fprintf(stderr, "disk prefix %s: %d tokens, %zu bytes, %.1f ms, %s\n",
                 hit ? "restore" : "save", n, size,
                 std::chrono::duration<double, std::milli>(clk::now() - before).count(), key.c_str());
         return true;

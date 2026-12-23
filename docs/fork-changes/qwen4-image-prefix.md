@@ -1,8 +1,10 @@
 # OpenCode 共通指示と画像分析用のディスクKV
 
+現行の通常チャットと子エージェントは[OpenCode共通KV](opencode-prefix.md)を使用する。以下の system-tools は旧方式の検証記録。
+
 ## MI50・MTP最大幅4・2スロット（2026-12-22）
 
-[起動手順](enpitsu-ja-mtp.md)のスクリプトが隣接する local-llm/opencode-preview/ruby_kv.py の --docker-args を使用する。共有NVMeの `/run/media/t-saka/ボリューム/AI/share/kv_cache/ruby` を /ruby-cache にマウントし、起動時に G9_IMAGE_CACHE_DIR=/ruby-cache を渡す。未設定ではディスク保存なし。モデル領域は読み取り専用。1枚のGPU上のQwen4、明示的なG9_PLE、デバイスKVを対象とする。上流の --dflash、GPU分割、ホストKVは対象外。
+[起動手順](enpitsu-ja-mtp.md)のスクリプトがRuby内の scripts/ruby_kv.py の --docker-args を使用する。共有NVMeの `/run/media/t-saka/ボリューム/AI/share/kv_cache/ruby` を /ruby-cache にマウントし、起動時に G9_IMAGE_CACHE_DIR=/ruby-cache を渡す。未設定ではディスク保存なし。モデル領域は読み取り専用。1枚のGPU上のQwen4、明示的なG9_PLE、デバイスKVを対象とする。上流の --dflash、GPU分割、ホストKVは対象外。
 
 - OpenCode の attachments/ruby-skill.js がローカルの Ruby プロバイダーの通常の主リクエストだけに `X-Ruby-Cache-Profile: system-tools` を付ける。画像なしで、先頭のsystem/developerとツール定義を残し、最初のユーザー発言以降を異なるダミー入力に差し替えて2回レンダリングする。両者と実入力のトークンが共通の先頭部分だけを対象にする。1024トークン未満は対象外。初回は保存コストがかかる。クライアントがsystemに含めた内容は保存対象になり得るため、保存領域を信頼できるローカル利用に限る。
 - 会話IDは使わない。本文や回答をスレッド単位で退避しない。スロットで同じ長さ以上を再利用できる場合はそれを優先する。通常のAPIリクエストには自動適用しない。画像分析は下記の専用ヘッダーと固定部分の境界を維持する。
@@ -25,76 +27,100 @@ Enpitsu-JA UD-Q4_K_XL、Visionロード、F16 KV 24576 × 2。毎回 `/opt/OpenC
 
 画像分析の合成試験は別の一時ディレクトリで実施。448角の赤から青へ画像を替え、17266トークン中17036再利用、prompt_ms は14683から1800へ短縮。通常テキストと画像の同時送信時もそれぞれ1534と17036を復元した。短い画像試験では固定指示A→B→Aで再利用736→0→736を確認。記録は隣接する benchmark-archive/rocm/2026-12-22/ruby-9761cca/mtp1207/ の disk-real-first.log、prefix-restart.log、disk-test-full.log、verifydisk.log、testprefix.py、opentest。
 
-## 旧画像分析用の設定と検証（2026-12-15）
+## Ruby KV管理CLI（2026-12-23）
 
-The server supports two independent Qwen4 image-analysis snapshots in the one-slot
-device-KV configuration with an explicit `G9_PLE` file and MTP disabled.
-DFlash2 can serve ordinary text requests between analyses.
-`G9_IMAGE_CACHE_DIR` is a startup setting. Leaving it unset disables the
-feature. The deployment below sets it to `/ruby-cache` in Docker.
+[起動スクリプト](../../scripts/start-enpitsu-ja.sh)は [Rubyの管理CLI](../../scripts/ruby_kv.py) の `--docker-args` を使用する。Python 3.9以上の標準ライブラリのみを使う。OpenCode、Studio、local-llm、Pillowは不要。Pythonや保存先が使えない場合は警告を出し、ディスクKVを付けずに通常推論を起動する。外部プロファイルなしでも動作する。モデル、PLE、Vision、Docker、GPU、実行バイナリの要件は[通常起動手順](enpitsu-ja-mtp.md)を参照。
 
-## Deployment
+ホスト側の環境変数はCLI呼び出し時に読む。起動スクリプトからも使う場合はシェルまたは scripts/local.env で export する。コンテナ内にこれらのホスト設定は渡さない。
 
-The sibling local-llm checkout owns the OpenCode plugin, the Python source
-of the staged instructions, and the environment-specific mount configuration.
-From the Ruby checkout, build g9-server and obtain the Docker arguments
-before starting the Enpitsu-JA command in [the Vision guide](qwen4-vision.md).
+|変数|既定値と用途|
+|---|---|
+|RUBY_KV_MOUNT|/run/media/t-saka/ボリューム。保存先を含む実マウントポイント|
+|RUBY_KV_ROOT|上記の AI/share/kv_cache/ruby。マウント直下より深い専用の絶対パスを指定|
+|RUBY_KV_PROFILES|Rubyの profiles/。外部指定時はこのディレクトリを置き換える。定義を使わない場合は空ディレクトリを指定|
 
-```bash
-cli=../local-llm/opencode-preview/ruby_kv.py
-args=$(python3 "$cli" --docker-args) || exit 1
-mapfile -t cache_args <<< "$args"
-```
+モデルは読み取り専用。保存先だけを /ruby-cache に書込可能で渡し、起動時に G9_IMAGE_CACHE_DIR=/ruby-cache を指定する。定義は専用の image-analysis/ ディレクトリを /ruby-profiles/image-analysis に読み取り専用で渡す。他のファイルや秘密情報を同居させない。定義のない場合も明示的な system-tools ヘッダーによるチャット用保存は利用できる。ヘッダーがない通常会話は対象外。
 
-Insert `"${cache_args[@]}"` before the image name in the Docker command.
-Keep the model and binary mounts read-only. The CLI verifies the writable
-NVMe mount, creates the dedicated data directory and binds the registered
-skill directory read-only under `/ruby-profiles/image-analysis`.
-For chat only, the OpenCode attachment plugin must be loaded in the CLI process.
-Use the same OpenCode provider, working directory and enabled tools for
-preparation and analysis.
+### 登録と版管理
+
+原本は local-llm の comfyui-local/image-analysis/kv-cache.json と kv-cache-batch.json（revision 1）。[配布版](../../profiles/image-analysis/)はこの2ファイルのみをバイト単位で複製する。プロンプト本体を含まない。source は既存サーバーが照合する識別子で、Pythonを読み込む指示ではない。
+
+- kv-cache.json の SHA-256 は `b49c9d5ec5584e731fb6bc0f48aebdf160693cc434a2d5039c4c1613e5b69e05`
+- kv-cache-batch.json は `c478983aa815d3afa7868e4e153dad4bfcd69f3a3d7faf5e88b415071325476b`
+
+原本だけを編集し、配布更新時に次を実行する。SOURCE_DIR は受領した原本2件のあるディレクトリ。再生成後に差分と出力ハッシュを確認する。実行中のサーバーにマウントした定義は運用切替まで変更しない。
 
 ```bash
-python3 "$cli" --skill image-analysis
-python3 "$cli" --list
-python3 "$cli" --update
+cli=scripts/ruby_kv.py
+python3 "$cli" --sync-from "$SOURCE_DIR"
+git diff -- profiles/
 ```
 
-The CLI uses a synthetic white PNG and calls the same staged_prompt builder.
-The plugin adds X-Ruby-Cache-Prepare only for the reserved preparation hint.
-Ruby encodes the placeholder through the ordinary Vision API, stops model
-prefill at the fixed boundary and returns an acknowledgement with zero
-generated tokens. The next real request can also build the file on demand.
-Update submits a current OpenCode request per registered definition so that
-even tool and system prompt changes participate. A valid hit reads the file
-and skips both the prefix computation and the rewrite. List checks file
-integrity and source timestamps offline. Only an actual rendered request
-can confirm token compatibility.
+配布版を変更せず別の登録先を使う場合は次のように指定する。登録先は専用の絶対パス。--register はローカル管理操作で、同一内容なら再書込せず変更時は一時ファイルを置き換える。
 
-## Registration and restoration
-
-For direct folder analysis use `--update --profile composition-pose-batch`.
-The direct client sends X-Ruby-Cache-Profile set to composition-pose-batch
-and uses kv-cache-batch.json in the same mount. It requires no OpenCode.
-Each profile keeps one generation in its own directory under image-analysis.
-Omitting the header selects chat. The remainder describes the chat profile.
-
-The chat definition is local-llm/comfyui-local/image-analysis/kv-cache.json.
-
-```json
-{
-  "skill": "image-analysis",
-  "stage": "main",
-  "profile": "composition-pose",
-  "source": "analyze_folder.staged_prompt",
-  "starts_with": "[image-analysis:composition+pose]\n",
-  "boundary": "\nHints:\n",
-  "revision": 1
-}
+```bash
+export RUBY_KV_PROFILES="$HOME/.config/ruby/profiles"
+python3 scripts/ruby_kv.py --register "$SOURCE_DIR/kv-cache.json"
+python3 scripts/ruby_kv.py --register "$SOURCE_DIR/kv-cache-batch.json"
+python3 scripts/ruby_kv.py --docker-args
+python3 scripts/ruby_kv.py --list
+python3 scripts/ruby_kv.py --verify --profile composition-pose-batch
 ```
 
-The registered builder reads the skill's SKILL.md. The definition names
-the source and boundary. Ruby accepts the image-analysis/main headers and
+--list は全世代のパスと整合性を表示する。--verify は選択した登録ファイルの欠落・破損でも非ゼロを返す。valid はファイルの検査に合格、check-update は定義ファイルの時刻が新しい場合の注意。コピーによる時刻変化だけでも出る。どちらも現在のモデルとの互換性は保証しない。モデル・テンプレート・固定入力との厳密な一致はサーバーが判定する。
+
+### Studio・OpenCodeからの利用
+
+呼び出し元が実運用と同じ system、tools、テンプレート設定、固定文、添付順を持つ新規1ターンの OpenAI chat/completions 本文を準備する。最後の user.content は text と image_url を各1件。準備にはダミーのヒントと小さな無地の data:image/png;base64,... を使う。実素材や履歴を準備用ファイルに残さない。Rubyは固定文を組み立てず、クライアントを起動しない。
+
+|HTTPヘッダー|値|
+|---|---|
+|X-Ruby-Skill|image-analysis|
+|X-Ruby-Stage|main|
+|X-Ruby-Cache-Profile|OpenCodeは composition-pose（省略可）、Studioの直接送信は composition-pose-batch|
+|X-Ruby-Cache-Prepare|事前準備時だけ 1。通常分析では省略|
+
+OpenCodeプラグインは従来どおり実際のリクエストにヘッダーを付けられる。Studioは既存のAPIへ直接送るか、以下のCLIに準備済み本文を渡す。既定の送信先は http://127.0.0.1:18081/v1/chat/completions 。別ポートは --endpoint でループバックの同一パスを指定。CLIは stream=false を設定し、リダイレクトとプロキシを使わない。
+
+```bash
+python3 scripts/ruby_kv.py --skill image-analysis --profile composition-pose-batch --input - < batch-request.json
+python3 scripts/ruby_kv.py --update --profile composition-pose --input chat-request.json
+# 全登録分は {"composition-pose": BODY1, "composition-pose-batch": BODY2} のJSON
+python3 scripts/ruby_kv.py --update --input requests-by-profile.json
+```
+
+準備成功時の choices[0].message.content は `Prepared image-analysis prefix`。CLIは確認後にプロファイルと prompt_n / cache_n を表示する。出力本文は生成しないが、画像エンコードと固定部分のプリフィルは発生し得る。--update は全対象の入力を事前確認してから順に問い合わせ、一致時はサーバーが復元し、欠落・不一致・破損時だけ作成する。通常の初回分析も自動作成できる。既存プロトコルの登録可能な画像IDは上記2種類。一般リクエストで未登録IDなら通常推論、準備専用ならエラーになる。外部からキャッシュのパスは指定できない。
+
+### 移行と検証
+
+起動スクリプトはRuby側の配布定義をマウントする。クライアントは先に --list、--verify、--docker-args をRuby CLIへ変更する。従来の引数なしの --update は、準備済み本文の受け渡しまたは既存ヘッダーによる直接送信に変更する。旧入口の廃止は呼び出し元の切替確認後にlocal-llm側で行う。
+
+`python3 -B tests/ruby_kv.py -v` は兄弟リポジトリのない一時配置で、起動引数（Docker代替）、定義なし、マウント不備、再配布、登録、スナップショット破損、両プロファイルのHTTP送信直前の内容を検査。5件合格。[保存形式テスト](../../tests/prefix_disk_fixture.cpp)では本物の prefix_disk::File とホストメモリを使い、保存・読込、異なるキー、切断ファイル、再作成、KV形式とMTP幅の変更を確認。出力ファイルはPython検査にも合格した。実サービスは GET /health と GET /v1/models のみ確認。実生成、実キャッシュへの書込、実コンテナの再起動や実モデルでの復元は実施していない。
+
+旧マウントとの照合では、両定義が稼働中のマウント元とバイト一致し、保存ルート、コンテナ内パス、G9_IMAGE_CACHE_DIR も同一だった。プロファイルのホスト側配置は互換性キーに含まれない。管理CLI単独の移行時点ではバイナリを変更していない。その後のOpenCode共通KV対応版では新規に保存した。旧ファイルの有効性は、作成時のモデルや実行バイナリなども一致する場合に限られる。
+
+保存形式の再検証はRubyのルートで次のように実施できる。テスト専用の空ディレクトリを使い、GPUとネットワークを渡さない。
+
+```bash
+source scripts/local.env
+out=$(mktemp -d)
+docker run --rm --network none --user "$(id -u):$(id -g)" \
+  -v "$PWD:/src:ro" -v "$out:/output" -w /src "$G9_IMAGE" sh -ec '
+  export PATH=/opt/rocm/llvm/bin:$PATH
+  clang -Ithird_party/llama.cpp/vendor/hash -c third_party/llama.cpp/vendor/hash/sha256/sha256.c -o /tmp/sha.o
+  clang++ -std=c++17 -Ithird_party/llama.cpp/vendor tests/prefix_disk_fixture.cpp /tmp/sha.o -o /tmp/check
+  /tmp/check /output/test'
+python3 -B - "$out/test" <<'PYTHON'
+from pathlib import Path
+import sys
+from scripts.ruby_kv import verify_snapshot
+assert verify_snapshot(next(Path(sys.argv[1]).glob("*.kv"))) == "valid"
+PYTHON
+```
+
+## Disk compatibility
+
+Ruby accepts the image-analysis/main headers and
 optionally X-Ruby-Cache-Profile set to composition-pose. Unknown profiles,
 non-staged prompts, prior conversation turns and multiple images bypass
 the dedicated path. The server checks the rendered token prefix against
@@ -118,8 +144,8 @@ No additional slot is allocated.
 The data file contains the state and a SHA-256 digest bound to its key.
 Buffered I/O uses the Linux page cache with a 4 MiB transfer buffer.
 The payload limit is 768 MiB. A short read or invalid digest causes a
-reset and cold prefill. A new file is flushed and renamed before retiring
-the previous generation. Use a dedicated directory per server. On storage
+reset and cold prefill. A new file is flushed and renamed at the same key. Up to 16 keys per profile are retained.
+A full directory rejects new keys without deleting existing snapshots. Use a dedicated directory per server. On storage
 failure live requests can still run. To recover, restore the mount, check
 the directory owner and run --update. Restarting the same container
 preserves the bind mounts and automatically reuses a matching file.

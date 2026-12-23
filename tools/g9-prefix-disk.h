@@ -74,7 +74,8 @@ public:
         if (!temporary.empty()) unlink(temporary.c_str());
     }
     bool copy(const fs::path & path, const std::vector<StateRegion> & regions,
-              size_t bytes, const std::string & key, bool saving) {
+              size_t bytes, const std::string & key, bool saving,
+              bool (*verify)(int, const std::string &, size_t) = nullptr) {
         if (saving) {
             temporary = path.string() + ".tmp.XXXXXX";
             auto name = temporary.string();
@@ -88,7 +89,12 @@ public:
         } else {
             fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
             struct stat st{};
-            if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || size_t(st.st_size) != bytes + 64) return false;
+            if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || size_t(st.st_size) != bytes + (verify ? 128 : 64)) return false;
+        }
+        // Stable per-role filenames carry the actual key in the file.
+        if (verify) {
+            std::string header = key;
+            if (!transfer(header.data(), header.size(), saving) || header != key) return false;
         }
         constexpr size_t block = 4 << 20;
         std::unique_ptr<unsigned char[]> buffer(new (std::nothrow) unsigned char[block]);
@@ -113,6 +119,7 @@ public:
             return transfer(stored.data(), stored.size(), false) && stored == digest;
         }
         if (!transfer(digest.data(), digest.size(), true) || fsync(fd)) return false;
+        if (verify && !verify(fd, key, bytes)) return false;
         const int result = close(fd);
         fd = -1;
         if (result || rename(temporary.c_str(), path.c_str())) return false;

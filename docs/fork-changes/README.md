@@ -2,6 +2,8 @@
 
 Each change has its own page with usage, validation, and benchmark results where available.
 
+- [Ruby KV cache CLI](qwen4-image-prefix.md) covers standalone setup, profile distribution, prepared requests and integrity checks.
+- [OpenCode fixed prefixes](opencode-prefix.md) documents explicit boundaries and one active snapshot per role and configuration.
 - [Enpitsu-JA default launch and MI50 benchmarks](enpitsu-ja-mtp.md) covers four slots, MTP depth 4, and DFlash2 comparisons.
 - [Qwen4 MTP budget and eight-row verification](qwen4-mtp-budget.md) covers the 1–4 request MI50 comparison and kernel dispatch audit.
 - [Qwen4 eight-row MTP optimizations](qwen4-verify8.md) covers the Q6_K head, DeltaNet, MoE down, and MI50 flag comparisons.
