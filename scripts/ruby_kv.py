@@ -174,13 +174,13 @@ def opencode_inventory(root, verify):
             stack.callback(os.close, fd)
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
             for path in sorted(directory.glob('*.kv')):
-                m = re.fullmatch(r'([a-z][a-z0-9-]{0,47})\.([0-9a-f]{64})\.kv', path.name)
+                m = re.fullmatch(r'([a-z][a-z0-9-]{0,47})\.(?:(off|high)\.)?([0-9a-f]{64})\.kv', path.name)
                 if not m:
                     continue
                 st = path.lstat()
                 if st.st_nlink != 1 or not stat.S_ISREG(st.st_mode):
                     continue
-                name = m.group(1)
+                name = m.group(1) + " mode=" + (m.group(2) or "legacy")
                 count, size = summary.get(name, (0, 0))
                 summary[name] = count + 1, size + st.st_size
                 if verify:

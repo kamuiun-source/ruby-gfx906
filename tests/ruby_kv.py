@@ -114,6 +114,23 @@ class TestKV(unittest.TestCase):
         p.symlink_to(self.cli)
         self.assertIn(' invalid ', self.cli_run(*args, ok=False))
 
+    def test_opencode_modes(self):
+        folder = self.data / 'chat/opencode'
+        folder.mkdir(parents=True)
+        for mode in ('', 'high.', 'off.'):
+            path = folder / ('anima-image.' + mode + 'c'*64 + '.kv')
+            payload = ('a'*64 + 'fixture').encode()
+            path.write_bytes(payload + hashlib.sha256(payload).hexdigest().encode())
+        for action in ('--verify', '--list'):
+            out = self.cli_run(action, '--opencode')
+            for mode in ('legacy', 'high', 'off'):
+                self.assertIn(f'opencode/anima-image mode={mode} count=1', out)
+            self.assertIn('chat/opencode count=3', out)
+        path.write_bytes(b'broken')
+        out = self.cli_run('--verify', '--opencode', ok=False)
+        self.assertIn('mode=off invalid', out)
+        self.assertIn('mode=high valid', out)
+
     def test_prepare(self):
         jobs = {}
         with patch.dict(os.environ, self.env, clear=True):

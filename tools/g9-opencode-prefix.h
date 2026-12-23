@@ -27,11 +27,13 @@ bool select(const Request &rq, std::string &id) {
     return true;
 }
 
-inline void log(const std::string &id, const char *action, const char *reason, int n,
+inline const char *mode(bool thinking) { return thinking ? "high" : "off"; }
+
+inline void log(const std::string &id, bool thinking, const char *action, const char *reason, int n,
                 size_t bytes, Clock::time_point start) {
-    fprintf(stderr, "opencode prefix role=%s action=%s reason=%s tokens=%d bytes=%zu ms=%.3f\n",
+    fprintf(stderr, "opencode prefix role=%s action=%s reason=%s tokens=%d bytes=%zu ms=%.3f mode=%s\n",
             id.c_str(), action, reason, n, bytes,
-            std::chrono::duration<double,std::milli>(Clock::now()-start).count());
+            std::chrono::duration<double,std::milli>(Clock::now()-start).count(), mode(thinking));
 }
 
 struct Handle {
@@ -48,9 +50,12 @@ inline int subdir(int parent, const char *name) {
 }
 
 inline bool managed(const std::string &name) {
-    if (name.size() < 69 || name.size() > 116 || name.compare(name.size()-3, 3, ".kv")) return false;
+    if (name.size() < 73 || name.size() > 121 || name.compare(name.size()-3, 3, ".kv")) return false;
     const auto dot = name.size()-68;
-    return name[dot] == '.' && valid(name.substr(0, dot)) &&
+    const auto sep = name.find('.');
+    if (sep == std::string::npos || sep >= dot) return false;
+    const auto label = name.substr(sep+1, dot-sep-1);
+    return (label == "high" || label == "off") && name[dot] == '.' && valid(name.substr(0, sep)) &&
         name.substr(dot+1,64).find_first_not_of("0123456789abcdef") == std::string::npos;
 }
 
@@ -110,18 +115,18 @@ inline bool verify(int fd, const std::string &key, size_t bytes) {
     return read(fd, stored.data(), 64) == 64 && stored == digest.finish();
 }
 
-// One stable pathname per role and engine configuration. A different
+// One stable pathname per role, effective thinking mode and engine configuration. A different
 // definition replaces only that role, after verification. No LRU or scan.
 class Store {
     Handle directory, existing;
     fs::path target;
     bool present = false;
 public:
-    const char *open_cache(const fs::path &root, const std::string &id, const std::string &identity) {
+    const char *open_cache(const fs::path &root, const std::string &id, bool thinking, const std::string &identity) {
         if (!valid(id)) return "invalid";
         prefix_disk::Hash config;
         config.add(identity.data(), identity.size());
-        const auto name = id + "." + config.finish() + ".kv";
+        const auto name = id + "." + mode(thinking) + "." + config.finish() + ".kv";
         Handle base(open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
         Handle chat(subdir(base.fd, "chat"));
         directory.fd = subdir(chat.fd, "opencode");

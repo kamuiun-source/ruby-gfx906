@@ -7,7 +7,7 @@
         GenOut & out = j.out;
         if (!j.r.image_prefix.prepare_only && L >= size_t(j.r.image_prefix.length)) {
             if (!j.r.image_prefix.role.empty())
-                oc_prefix::log(j.r.image_prefix.role, "reuse", "live", int(L), 0, t0);
+                oc_prefix::log(j.r.image_prefix.role, j.r.image_prefix.thinking, "reuse", "live", int(L), 0, t0);
             return false;
         }
         if (image_cache_.prepare(m, S, j.T, j.r.image_prefix, feed_text, L)) {

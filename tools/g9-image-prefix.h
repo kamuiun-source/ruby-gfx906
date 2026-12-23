@@ -8,6 +8,7 @@ struct ImageProfile {
     bool batch = false, system = false;
     int length = 0;
     bool prepare_only = false;
+    bool thinking = false;
 };
 
 // Only a fresh staged analysis can seed the snapshot. Locate the literal
@@ -82,6 +83,8 @@ static void select_disk_prefix(const httplib::Request & rq, const json & msgs,
     if (!images.empty()) {
         profile.length = image_prefix_length(rq, msgs, cp, tx, marker, tokens, images, profile);
     } else if (oc_prefix::select(rq, profile.role)) {
+        // Use the final template switch after defaults and effort resolution.
+        if (!profile.role.empty()) profile.thinking = input.enable_thinking;
         auto in = input;
         size_t i = 0;
         while (i < in.messages.size() && (in.messages[i].role == "system" || in.messages[i].role == "developer")) ++i;
@@ -91,7 +94,7 @@ static void select_disk_prefix(const httplib::Request & rq, const json & msgs,
             std::string safe;
             fixed = oc_prefix::boundary(msgs, cp, tx, tokens, &safe);
             if (fixed < 1024 || fixed + 1 >= tokens.size()) {
-                oc_prefix::log(profile.role, "skip", "boundary", int(fixed), 0, clk::now());
+                oc_prefix::log(profile.role, profile.thinking, "skip", "boundary", int(fixed), 0, clk::now());
                 return;
             }
             // Re-render without any variable system suffix or subsequent
@@ -111,12 +114,12 @@ static void select_disk_prefix(const httplib::Request & rq, const json & msgs,
                 n = std::mismatch(tokens.begin(), tokens.begin() + std::min(n, alt.size()), alt.begin()).first - tokens.begin();
             } catch (const std::exception &) {
                 if (!fixed) throw;
-                oc_prefix::log(profile.role, "skip", "template", 0, 0, clk::now());
+                oc_prefix::log(profile.role, profile.thinking, "skip", "template", 0, 0, clk::now());
                 return;
             }
         }
         if (fixed > n) {
-            oc_prefix::log(profile.role, "skip", "token-mismatch", int(n), 0, clk::now());
+            oc_prefix::log(profile.role, profile.thinking, "skip", "token-mismatch", int(n), 0, clk::now());
             return;
         }
         if (fixed) n = fixed;
@@ -124,7 +127,7 @@ static void select_disk_prefix(const httplib::Request & rq, const json & msgs,
         profile.system = true;
         profile.length = int(n);
         profile.definition = "system-tools-v1";
-        if (!profile.role.empty()) profile.definition += "/opencode/" + profile.role;
+        if (!profile.role.empty()) profile.definition += "/opencode/" + profile.role + "/" + oc_prefix::mode(profile.thinking);
     }
     if (profile.length)
         profile.definition = json::array({profile.definition, common_chat_templates_source(tx.templates()),
@@ -145,7 +148,7 @@ public:
         const auto &role = profile.role;
         const auto started = clk::now();
         auto skip = [&](const char *reason, size_t bytes = 0) {
-            if (!role.empty()) oc_prefix::log(role, "skip", reason, n, bytes, started);
+            if (!role.empty()) oc_prefix::log(role, profile.thinking, "skip", reason, n, bytes, started);
             return false;
         };
         if (!n || identity.empty()) return skip("identity");
@@ -166,7 +169,7 @@ public:
         std::filesystem::path path;
         std::filesystem::space_info space{};
         if (!role.empty()) {
-            if (auto reason = store.open_cache(getenv("G9_IMAGE_CACHE_DIR"), role, identity))
+            if (auto reason = store.open_cache(getenv("G9_IMAGE_CACHE_DIR"), role, profile.thinking, identity))
                 return skip(reason, size);
             path = store.path();
             if (!store.exists()) {
@@ -200,7 +203,7 @@ public:
             prefix_disk::File().copy(path, regions, size, key, false, role.empty() ? nullptr : oc_prefix::verify);
         if (hit) {
             model.resume_image_prefix(tokens.data(), n);
-            if (!role.empty()) oc_prefix::log(role, "restore", "disk",
+            if (!role.empty()) oc_prefix::log(role, profile.thinking, "restore", "disk",
                                               n, size, before);
         }
         else {
@@ -212,8 +215,8 @@ public:
             if (!role.empty()) {
                 const char *reason = store.exists() ? store.reserve(size) : nullptr;
                 if (!reason && !prefix_disk::File().copy(path, regions, size, key, true, oc_prefix::verify)) reason = "write";
-                if (reason) oc_prefix::log(role, "skip", reason, n, size, before);
-                else oc_prefix::log(role, "save", store.exists() ? "refresh" : "miss", n, size, before);
+                if (reason) oc_prefix::log(role, profile.thinking, "skip", reason, n, size, before);
+                else oc_prefix::log(role, profile.thinking, "save", store.exists() ? "refresh" : "miss", n, size, before);
             } else if (space.available < size + (64ULL << 20) || !prefix_disk::File().copy(path, regions, size, key, true)) {
                 fprintf(stderr, "image prefix save failed, using live prefill\n");
                 reused = 0;

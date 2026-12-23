@@ -32,7 +32,7 @@ struct Request {
 }
 struct ImgSpan { int at; };
 struct Message { std::string role, content; };
-struct common_chat_templates_inputs { std::vector<Message> messages; std::string tools; };
+struct common_chat_templates_inputs { std::vector<Message> messages; std::string tools; bool enable_thinking = false; };
 struct Part { std::string text; bool is_input; };
 struct common_chat_params {
     struct Prompt {
@@ -81,20 +81,22 @@ size_t count() {
     for (auto &e:fs::directory_iterator(dir)) n+=oc_prefix::managed(e.path().filename());
     return n;
 }
-int run(std::string name, std::string user, bool hit, char fixed='x', bool skip=false) {
+int run(std::string name, std::string user, bool hit, char fixed='x', bool skip=false, bool thinking=false) {
     httplib::Request r;
     r.headers.emplace(header, name);
     const auto text = std::string(1100,fixed) + (name=="system-tools" ? "" :
         "\n<!-- ruby:prefix-end:v1 -->\nfolder=/test/" + user + " date=" + user);
     common_chat_templates_inputs in{{{"system",text},{"user",user},
                                      {"assistant","answer"+user},{"tool","variable"+user}}, "tools"};
+    // Identical token IDs exercise the mode guard independently of the template.
+    in.enable_thinking = thinking;
     json msgs = json::array({{{"role","system"},{"content",text}}});
     Text tx;
     const auto cp = common_chat_templates_apply(0,in);
     const auto ids = tx.prompt_tokens(cp);
     ImageProfile p;
     select_disk_prefix(r,msgs,cp,tx,nullptr,ids,{},p,in);
-    assert(p.length == 1105);
+    assert(p.length == 1105 && p.thinking == (thinking && name != "system-tools"));
     ImagePrefixCache cache("/proc/self/exe",32768,true,4,"");
     Slot slot;
     Qwen35 model;
@@ -120,14 +122,16 @@ int main(int argc,char **argv) {
         run("opencode/anima-image","fresh session",true,'z');
         run("opencode/main","restarted",true);
         run("opencode/other","restarted",true);
-        assert(count()==3);
+        run("opencode/main","restart high",true,'x',false,true);
+        run("opencode/anima-image","restart high",true,'x',false,true);
+        assert(count()==5);
         return 0;
     }
     assert(fs::create_directory(root));
     const auto old=root/"chat/system-tools";
     fs::create_directories(old);
     run("system-tools","test",false);
-    run("system-tools","new",true);
+    run("system-tools","new",true,'x',false,true);
     for(int i=1;i<16;++i) std::ofstream(old/(std::to_string(i)+".kv"))<<"old";
     for(std::string label:{"","opencode/","opencode/../x","opencode/A","opencode/2","opencode/a/b",
                            "opencode/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvw"}) {
@@ -164,12 +168,14 @@ int main(int argc,char **argv) {
     run("opencode/main","first",false);
     run(a,"task A",false);
     run("opencode/other","task B",false);
+    for (auto role: {std::string("opencode/main"),a}) run(role,"high",false,'x',false,true);
     run(a,"new folder",true);
     run("opencode/main","different history",true);
-    assert(count()==3);
+    for (auto role: {std::string("opencode/main"),a}) run(role,"high again",true,'x',false,true);
+    assert(count()==5);
     {
         oc_prefix::Store locked;
-        assert(!locked.open_cache(root,"test","fixture"));
+        assert(!locked.open_cache(root,"test",false,"fixture"));
         run("opencode/main","busy",false,'x',true);
         assert(locked.reserve(oc_prefix::max_payload+1));
     }
@@ -181,18 +187,19 @@ int main(int argc,char **argv) {
     run(a,"new folder",true,'z');
     run("opencode/main","unchanged",true);
     run("opencode/other","unchanged",true);
-    assert(count()==3);
+    assert(count()==5);
     for (auto &entry:fs::directory_iterator(dir))
-        if(entry.path().filename().string().find("anima-image.")==0)
+        if(entry.path().filename().string().find("anima-image.off.")==0)
             fs::resize_file(entry.path(),1);
     run(a,"repair",false,'z');
     run(a,"repair again",true,'z');
-    assert(count()==3);
+    run(a,"other mode unchanged",true,'x',false,true);
+    assert(count()==5);
     assert(std::distance(fs::directory_iterator(old),fs::directory_iterator())==16);
     auto unsafe=root/"unsafe";
     fs::create_directory(unsafe);
     fs::create_directory_symlink(old,unsafe/"chat");
     oc_prefix::Store bad;
-    assert(bad.open_cache(unsafe,"main","fixture"));
+    assert(bad.open_cache(unsafe,"main",false,"fixture"));
     assert(!fs::exists(old/"opencode"));
 }
