@@ -2,7 +2,7 @@
 
 Each change has its own page with usage, validation, and benchmark results where available.
 
-- [Enpitsu-JA default launch and MI50 benchmarks](enpitsu-ja-mtp.md) covers two slots, MTP depth 4, and DFlash2 comparisons.
+- [Enpitsu-JA default launch and MI50 benchmarks](enpitsu-ja-mtp.md) covers four slots, MTP depth 4, and DFlash2 comparisons.
 - [Qwen4 MTP budget and eight-row verification](qwen4-mtp-budget.md) covers the 1–4 request MI50 comparison and kernel dispatch audit.
 - [Qwen4 eight-row MTP optimizations](qwen4-verify8.md) covers the Q6_K head, DeltaNet, MoE down, and MI50 flag comparisons.
 - [Qwen4 configurable MTP verification](qwen4-verify16.md) covers 8, 12 and 16 rows, numerical checks and measured acceptance.
