@@ -15,3 +15,11 @@
 - If a cross-project dependency is technically unavoidable or removing it would require duplicate maintenance, report it to the user and consult them before committing to a design. Explain what depends on what, why, the impact on standalone use and updates, the alternatives and your recommendation. If discovered mid-task, pause the affected change until the user responds. Continue independent work.
 - Do not maintain parallel copies of code, configuration, prompts or workflows to achieve standalone operation. Bundled artifacts must be reproducible from one authoritative source. Apply edits only to that source.
 - During handoff, document inputs, outputs, dependencies and update procedures. Verify standalone use without sibling checkouts, then check the integration. Switch callers before retiring old entry points. Avoid duplicate maintained implementations.
+
+## Design decisions
+
+1. Prioritize the user's stated goals and design constraints. Do not invent requirements for speculative future features or compatibility.
+2. Before implementation, trace inputs to outputs. Identify the source of truth, who reads and writes each item, and when updates occur.
+3. Among options that meet the requirements, favor existing mechanisms and shared originals. Minimize components to maintain and processing steps, and keep setup easy to reproduce.
+4. If explicit constraints conflict or the design intent must change, explain the conflict, impact, options and recommendation. Consult the user before changing the affected part.
+5. After implementation, test behavior and compare the actual data sources, execution paths, storage and reuse boundaries with the original intent. Check for unintended processing or maintenance work. Report discrepancies and anything unverified.

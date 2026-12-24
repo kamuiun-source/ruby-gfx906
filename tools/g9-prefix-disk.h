@@ -1,5 +1,6 @@
 #pragma once
 #include <filesystem>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -28,12 +29,34 @@ struct Hash {
     }
 };
 
-inline std::string fingerprint(const std::string & model, int context, bool q8, int depth, const std::string & head) {
+// Only exclude audited settings. New G9 flags remain part of the key by default.
+// These snapshots stop before vision embeddings and speculative decoding.
+inline bool operational_setting(std::string_view entry) {
+    const auto name = entry.substr(0, entry.find('='));
+    for (auto key : {
+        "G9_IMAGE_CACHE_DIR", "G9_WARMUP", "G9_SSE_PING", "G9_CTX_400",
+        "G9_SLOW_MS", "G9_SRV_PROF", "G9_SYS_CHECKPOINT_LOG", "G9_DFLASH_LOG",
+        "G9_CHAT_RESUME_MB", "G9_CHAT_RESUME_MIN", "G9_CKPT_HOST_MB",
+        "G9_VISION_GPU", "G9_VISION_FA72",
+        "G9_SPEC_ADAPT", "G9_SPEC_UP", "G9_SPEC_DOWN", "G9_SPEC_VOCAB",
+        "G9_NGRAM", "G9_NGRAM_FULL", "G9_NGRAM_AGREE", "G9_NGRAM_GATE",
+        "G9_LOOKUP_IMG", "G9_LOOKUP", "G9_LOOKUP_LOG", "G9_LOOKUP_MAX",
+        "G9_LOOKUP_RUN", "G9_LOOKUP_STRIP", "G9_MTP_CLAMP", "G9_MTP_BATCH",
+        "G9_MTP_DRAFT_BATCH", "G9_MTP_TOPK_BATCH", "G9_MTP_BUDGET",
+        "G9_MTP_BUDGET_PAIR", "G9_MTP_BUDGET_ROWS", "G9_MTP_BUDGET_OVERLAP",
+        "G9_MTP_BUDGET_COST"
+    }) if (name == key) return true;
+    return false;
+}
+
+inline std::string fingerprint(const std::string & model, int /*context*/, bool q8, int depth, const std::string & head) {
     // Only explicit PLE files are supported. Fail closed for implicit split resolution.
     if (!getenv("G9_IMAGE_CACHE_DIR") || !getenv("G9_PLE") || !*getenv("G9_PLE")) return {};
-    json identity = {"ruby-prefix-v2", context, q8, depth};
+    // image_prefix_regions checks capacity and the payload key covers the
+    // actual region lengths (including QSA). Prefill only uses MTP on/off.
+    json identity = {"ruby-prefix-v3", q8, depth > 0};
     std::vector<std::string> files = {model, "/proc/self/exe"};
-    if (depth && !head.empty()) files.push_back(head);
+    if (depth > 0 && !head.empty()) files.push_back(head);
     for (auto name : {"G9_PLE", "G9_ATTENTION_LORA", "G9_OUTPUT_LORA"}) {
         const char * path = getenv(name);
         if (path && *path) files.emplace_back(path);
@@ -46,7 +69,7 @@ inline std::string fingerprint(const std::string & model, int context, bool q8, 
     }
     std::vector<std::string> flags;
     for (auto e = environ; *e; ++e)
-        if (strncmp(*e, "G9_", 3) == 0) flags.emplace_back(*e);
+        if (strncmp(*e, "G9_", 3) == 0 && !operational_setting(*e)) flags.emplace_back(*e);
     std::sort(flags.begin(), flags.end());
     identity.push_back(flags);
     return identity.dump();

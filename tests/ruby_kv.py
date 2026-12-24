@@ -117,15 +117,15 @@ class TestKV(unittest.TestCase):
     def test_opencode_modes(self):
         folder = self.data / 'chat/opencode'
         folder.mkdir(parents=True)
-        for mode in ('', 'high.', 'off.'):
+        for mode in ('', 'high.', 'low.', 'xhigh.', 'off.'):
             path = folder / ('anima-image.' + mode + 'c'*64 + '.kv')
             payload = ('a'*64 + 'fixture').encode()
             path.write_bytes(payload + hashlib.sha256(payload).hexdigest().encode())
         for action in ('--verify', '--list'):
             out = self.cli_run(action, '--opencode')
-            for mode in ('legacy', 'high', 'off'):
+            for mode in ('legacy', 'high', 'low', 'xhigh', 'off'):
                 self.assertIn(f'opencode/anima-image mode={mode} count=1', out)
-            self.assertIn('chat/opencode count=3', out)
+            self.assertIn('chat/opencode count=5', out)
         path.write_bytes(b'broken')
         out = self.cli_run('--verify', '--opencode', ok=False)
         self.assertIn('mode=off invalid', out)

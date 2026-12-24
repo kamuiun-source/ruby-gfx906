@@ -27,9 +27,30 @@ bool select(const Request &rq, std::string &id) {
     return true;
 }
 
-inline const char *mode(bool thinking) { return thinking ? "high" : "off"; }
+enum class Effort { Off, Low, High, XHigh };
 
-inline void log(const std::string &id, bool thinking, const char *action, const char *reason, int n,
+inline const char *mode(Effort effort) {
+    switch (effort) {
+        case Effort::Off: return "off";
+        case Effort::Low: return "low";
+        case Effort::XHigh: return "xhigh";
+        default: return "high";
+    }
+}
+
+// Enpitsu uses high when enabled without an explicit level. The server
+// already resolved aliases and serialized the supported level for Jinja.
+inline Effort resolved_effort(const common_chat_templates_inputs &in) {
+    if (!in.enable_thinking) return Effort::Off;
+    auto it = in.chat_template_kwargs.find("reasoning_effort");
+    if (it != in.chat_template_kwargs.end()) {
+        if (it->second == R"("low")") return Effort::Low;
+        if (it->second == R"("xhigh")") return Effort::XHigh;
+    }
+    return Effort::High;
+}
+
+inline void log(const std::string &id, Effort thinking, const char *action, const char *reason, int n,
                 size_t bytes, Clock::time_point start) {
     fprintf(stderr, "opencode prefix role=%s action=%s reason=%s tokens=%d bytes=%zu ms=%.3f mode=%s\n",
             id.c_str(), action, reason, n, bytes,
@@ -50,12 +71,12 @@ inline int subdir(int parent, const char *name) {
 }
 
 inline bool managed(const std::string &name) {
-    if (name.size() < 73 || name.size() > 121 || name.compare(name.size()-3, 3, ".kv")) return false;
+    if (name.size() < 73 || name.size() > 122 || name.compare(name.size()-3, 3, ".kv")) return false;
     const auto dot = name.size()-68;
     const auto sep = name.find('.');
     if (sep == std::string::npos || sep >= dot) return false;
     const auto label = name.substr(sep+1, dot-sep-1);
-    return (label == "high" || label == "off") && name[dot] == '.' && valid(name.substr(0, sep)) &&
+    return (label == "high" || label == "off" || label == "low" || label == "xhigh") && name[dot] == '.' && valid(name.substr(0, sep)) &&
         name.substr(dot+1,64).find_first_not_of("0123456789abcdef") == std::string::npos;
 }
 
@@ -122,7 +143,7 @@ class Store {
     fs::path target;
     bool present = false;
 public:
-    const char *open_cache(const fs::path &root, const std::string &id, bool thinking, const std::string &identity) {
+    const char *open_cache(const fs::path &root, const std::string &id, Effort thinking, const std::string &identity) {
         if (!valid(id)) return "invalid";
         prefix_disk::Hash config;
         config.add(identity.data(), identity.size());

@@ -21,9 +21,9 @@ export RUBY_KV_ROOT="$out/test"
 RUBY_KV_MOUNT=$(findmnt -n -o TARGET -T "$out")
 export RUBY_KV_MOUNT
 python3 -B scripts/ruby_kv.py --verify --opencode | tee "$out/list"
-grep -q 'chat/opencode count=5 ' "$out/list"
+grep -q 'chat/opencode count=8 ' "$out/list"
 for role in main anima-image; do
-    for mode in off high; do
+    for mode in off low high; do
         grep -q "^opencode/$role mode=$mode count=1 " "$out/list"
     done
 done

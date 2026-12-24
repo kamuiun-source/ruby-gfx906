@@ -129,10 +129,13 @@ A token spanning the boundary stays in the suffix.
 
 The file path is `$G9_IMAGE_CACHE_DIR/image-analysis/composition-pose/<sha256>.kv`.
 The key includes the definition, exact fixed token IDs, state sizes, runtime
-G9 settings, context, KV format and file identities of the executable, model,
+G9 settings except operational_setting exclusions, MTP presence, KV format
+and file identities of the executable, MTP head, model,
 PLE and configured adapters. The file identities use path, inode, size and
 nanosecond modification and change times. Replacing a model or rebuilding
-the executable can invalidate a snapshot. Restart Ruby after changing weights.
+the executable can invalidate a snapshot. The v3 key ignores context capacity
+and positive MTP depth. The prefix must fit and its state layout must match.
+Restart Ruby after changing weights.
 
 Normal checkpoints assume earlier attention rows survive. This snapshot
 also restores K/V and QSA raw and pooled keys, GDN, convolution state and

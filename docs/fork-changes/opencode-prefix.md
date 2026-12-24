@@ -20,7 +20,7 @@ const content = fixedText + "\n<!-- ruby:prefix-end:v1 -->\n" + variableText
 
 [境界処理](../../tools/g9-opencode-prefix.h)は元のsystemとテンプレート適用後の境界を照合し、入力属性付きで境界直前までを再トークン化する。実トークンと一致する先頭だけを使い、末尾の差が4トークン超または共通部分が1024トークン未満なら対象外。さらに可変部分を除いたsystemと2種類の仮ユーザー入力でも先頭の一致を確認する。境界より前のテンプレート出力に固定ツール定義が含まれる場合はそれも対象になる。Ruby単独ではツールや固定文の内容が本当に不変か判定できない。
 
-利用可能なライブ履歴が同等以上なら優先。なければ `$G9_IMAGE_CACHE_DIR/chat/opencode/<担当ID>.<offまたはhigh>.<構成SHA256>.kv` を参照。構成は既存のモデル、実行ファイル、PLE、MTP、アダプタ、コンテキスト、KV形式、G9環境変数等の識別情報。ファイル内の先頭64文字に担当・構成・テンプレート・実トークン列・状態サイズを含む互換キー、続いて状態、末尾64文字にキーと状態の検査値を格納。同じ構成・担当でoffとhighを各1ファイル保存。更新時は4 MiB単位で一時ファイルを保存し、同期・再読込検証後に同じ名前に置換する。以前のバイナリやモデルに属する別構成は自動削除しない。
+利用可能なライブ履歴が同等以上なら優先。なければ `$G9_IMAGE_CACHE_DIR/chat/opencode/<担当ID>.<off|low|high|xhigh>.<構成SHA256>.kv` を参照。構成キー ruby-prefix-v3 はモデル、実行ファイル、PLE、MTP有無とヘッド、アダプタ、KV形式、計算に関わるG9設定を含む。ファイル内の先頭64文字に担当・構成・テンプレート・実トークン列・状態サイズを含む互換キー、続いて状態、末尾64文字にキーと状態の検査値を格納。同じ構成・担当で実際に使った思考モードごとに1ファイル保存。更新時は4 MiB単位で一時ファイルを保存し、同期・再読込検証後に同じ名前に置換する。以前のバイナリやモデルに属する別構成は自動削除しない。
 
 旧 chat/system-tools の16件とは別管理。LRUや総量拡張はない。1件の状態上限768 MiB、保存時は新ファイル分に加えて64 MiBの余裕が必要。新領域に対する非ブロッキングの排他ロックが取れない場合は通常の推論を続行。担当数・構成数に比例して総量が増えるためローカルの信頼されたクライアントでのみ使う。新担当に事前登録は不要。同じ担当・同じ思考モードに異なる固定定義を交互に送ると、成功した更新ごとに有効版が切り替わる。
 
@@ -33,11 +33,19 @@ python3 scripts/ruby_kv.py --verify --opencode
 
 ## 思考モード別の保存と切替
 
-新規のヘッダーや起動フラグは不要。Rubyがテンプレートに渡す最終的な `enable_thinking` を使い、false は off、true は high としてファイル名と互換キーの両方に含める。high はEnpitsuの思考オンを表す。段階指定は追加しない。モデルの既定ではなくサーバーの既定（通常オン、`--no-think` ならオフ）、リクエストの `enable_thinking`、`reasoning_effort`、`chat_template_kwargs` を既存の優先順で解決する。矛盾する明示指定は従来どおり400。モードが同じでもテンプレートや固定トークンの変更は照合し直す。スキル更新後はそのモードが次に使われる時に新しい固定列を検証し、成功時に該当ファイルだけを置換する。
+OpenCode・Studioからは `POST /v1/chat/completions` の本文に次のフィールドを含める。通常の messages と既存のキャッシュ用ヘッダー・マーカーは維持する。
+
+```json
+{"chat_template_kwargs":{"enable_thinking":true},"reasoning_effort":"low"}
+```
+
+Offは `enable_thinking=false` で effort を省略し、Highは上記の low を high に変更する。トップレベルに矛盾する enable_thinking を残さないこと。chat_template_kwargs 内の reasoning_effort はトップレベルより優先される。呼び出し元の既定Offは変更不要。Ruby単体で指定をすべて省略するとサーバー既定に従う（通常オン、`--no-think` ならオフ）。
+
+新規のヘッダーや起動フラグは不要。Enpitsuのテンプレートに渡す解決済みの値を使い、思考オフは off、オンで段階省略は high、明示時は low・high・xhigh をファイル名と互換キーに反映する。medium はこのモデルでは high として扱われる。矛盾する明示指定は従来どおり400。モードが同じでもテンプレートや固定トークンの変更は照合し直す。スキル更新後はそのモードが次に使われる時に新しい固定列を検証し、成功時に該当ファイルだけを置換する。
 
 通常チャットと全担当が対象。旧画像分析の単発・バッチ、および system-tools の形式は変えない。旧ファイルは自動削除・移行せず、CLIでは mode=legacy として別に集計する。構成更新後は各モードの初回に新規保存されるため、旧ファイルも含めて空き容量を確認する。ログは action=save reason=miss（初回）、action=restore reason=disk（復元）、action=save reason=refresh（更新）、action=reuse reason=live（ライブ優先）と mode を参照する。
 
-停止可能な時間帯に `bash scripts/build.sh g9-server` でビルドし、[常用起動手順](enpitsu-ja-mtp.md)でコンテナを作り直す。別プロセスでの再利用確認は同一バイナリ・同一環境を保って起動し直し、各担当で off → high → off → high の順に新規の会話を送る。後半が disk で、ファイル数と更新時刻が変わらないことを確認する。
+停止可能な時間帯に `bash scripts/build.sh g9-server` でビルドし、[常用起動手順](enpitsu-ja-mtp.md)でコンテナを作り直す。別プロセスでの再利用確認は同一バイナリ・同一環境を保って起動し直し、各担当で off → low → high → off → low → high の順に新規の会話を送る。後半が disk で、ファイル数と更新時刻が変わらないことを確認する。
 
 ## 隔離検証
 
@@ -47,7 +55,7 @@ python3 scripts/ruby_kv.py --verify --opencode
 
 分離前の local-llm/runs/opencode-skill-kv/README.md では思考切替時に8件が更新された。今回は保存仕様の変更を検証するため空の専用保存先で測定。MI50 1枚、Enpitsu-JA UD-Q4_K_XL、32,768×4、Q8_0 KV、MTP幅4、Visionロード。テキストAPI、温度0.4、seed 12345、出力上限1。通常とAnimaの各ラベルで異なる長さの合成固定文を使用。実際のOpenCodeスキル本文や生成品質の評価は含めていない。
 
-各担当で off → high → off → high。1巡目は enable_thinking=false と既定オン。検証用サーバーを再作成し、同じバイナリ・設定・ディスクのままライブKVを空にした。2巡目は reasoning_effort=none と chat_template_kwargs.reasoning_effort=high を使用し、境界後の作業場所も変更した。
+各担当で off → low → high → off → low → high。1巡目は enable_thinking=false と既定オン。検証用サーバーを再作成し、同じバイナリ・設定・ディスクのままライブKVを空にした。2巡目は reasoning_effort=none と chat_template_kwargs.reasoning_effort=high を使用し、境界後の作業場所も変更した。
 
 |担当|モード|初回 prompt_ms|復元トークン|ディスク復元 ms|2巡目 prompt_ms|ファイル bytes|
 |---|---|---:|---:|---:|---:|---:|
@@ -74,3 +82,33 @@ local-llm の runs/opencode-kv-folders/README.md と同ディレクトリの計�
 |local-llm|anima-image|16,545 / 21,330|77.57%|4.60秒|
 
 実環境確認後も担当ごとに1件、計566,817,856バイト。親の継続ターンではライブ履歴も再利用した。alphaは起動直後のため速度倍率は算出しない。別フォルダの指示と題材が反映されたことを確認した。生成本文の完全一致や画像生成はこの実測の対象外。
+
+
+## 2026-12-23 容量とMTP幅をまたぐ再利用
+
+OpenCode・旧system-tools・画像分析は同じ構成判定を使用。MTPの正の幅とコンテキスト上限は区別しない。固定列が現在の容量内に収まり、実際のトークン列、状態領域ごとのサイズ、検査値が一致する場合だけ復元する。QSAの有効化等で領域が変われば再計算する。MTP無効時は別構成。実行ファイルの差し替えは引き続き別構成になる。
+
+保存ルート、監視ログ、SSE、起動時のウォームアップ、会話退避予算、画像エンコーダの配置、投機候補の選択や検証予算など、除外する環境変数は tools/g9-prefix-disk.h の operational_setting に列挙。未確認のG9変数やプリフィルの分割幅は保持。新しいルートに以前のファイルがなければ再作成。v2からの自動移行なし。反映は bash scripts/build.sh g9-server とサーバー再作成。追加の設定なし。
+
+## Lowの確認（2026-12-24）
+
+Low指定そのものは従来から有効。従来はオン全体が high の保存先を使い、固定トークンが異なると再作成された。保存先の分離には新バイナリでの再起動が必要。従来のMI50測定は上記の2モードについての記録。
+
+- Enpitsu-JA UD-Q4_K_XLの実テンプレートでH3ろうそくの先頭が `Reasoning effort is set to low.` となり、入力は1,932トークン。既存のMI50検品4問（local-llm の runs/edama-1224/low）ではLowは4問完了、計17,613生成。Highは3問完了、未完を含め計72,323生成。各1回、ディスク復元なし。
+- 隔離したCPU検証で実モデルのテンプレート・トークナイザー、合成した固定文、実際の保存・復元処理を使用。GPU状態は4バイトの模擬値。main と anima-image で off → high → low → xhigh → medium → low を別プロセスでも反復。Lowの復元は各1,617・1,618トークン。2巡目は12件ともディスク復元。実GPUの状態復元・性能は今回未測定。
+- 回帰試験は `bash tests/opencode_prefix.sh` と `python3 -B tests/ruby_kv.py`。前者はテンプレートも模擬し、同一トークン列でもモードを分離する。8ファイルの検証と再起動後の復元を確認。
+
+### MI50での3モード復元（2026-12-24）
+
+上記の隔離試験後、常用構成のEnpitsu-JA、4枠×32,768、Q8_0 KV、MTP幅4、Vision有効で確認。既存担当の上書きを避けるため、合成固定文と専用IDを使い、温度0・最大4生成で各1回測定。Off → Low → High の順に各担当の固定KVを保存し、空き時にコンテナを再作成。境界後の作業場所を変更し同順に送信した。初回は enable_thinking とオン時のトップレベル reasoning_effort、2巡目は chat_template_kwargs.reasoning_effort を使用。
+
+|担当ID|モード|初回 prompt_ms|復元時 prompt_ms|復元のみ ms|cache_n|新規入力|
+|---|---|---:|---:|---:|---:|---:|
+|verify-main-1224|off|2051|449|336|1608|31|
+|verify-main-1224|low|3625|427|336|1608|30|
+|verify-main-1224|high|2848|413|322|1608|30|
+|verify-anima-1224|off|4360|433|336|1961|31|
+|verify-anima-1224|low|3127|425|330|1961|30|
+|verify-anima-1224|high|3470|452|356|1961|30|
+
+初回6件は save/miss、2巡目6件は restore/disk。更新・再作成は0件。inode、サイズ、更新時刻に変化なし。6件合計582,441,024バイト。OSのページキャッシュは維持。回答品質は対象外。ローカルの build/kv-modes-mi50-1224/ に results.txt、1.log、2.log と各回のファイル情報を記録。

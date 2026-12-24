@@ -8,7 +8,7 @@ struct ImageProfile {
     bool batch = false, system = false;
     int length = 0;
     bool prepare_only = false;
-    bool thinking = false;
+    oc_prefix::Effort thinking = oc_prefix::Effort::Off;
 };
 
 // Only a fresh staged analysis can seed the snapshot. Locate the literal
@@ -84,7 +84,7 @@ static void select_disk_prefix(const httplib::Request & rq, const json & msgs,
         profile.length = image_prefix_length(rq, msgs, cp, tx, marker, tokens, images, profile);
     } else if (oc_prefix::select(rq, profile.role)) {
         // Use the final template switch after defaults and effort resolution.
-        if (!profile.role.empty()) profile.thinking = input.enable_thinking;
+        if (!profile.role.empty()) profile.thinking = oc_prefix::resolved_effort(input);
         auto in = input;
         size_t i = 0;
         while (i < in.messages.size() && (in.messages[i].role == "system" || in.messages[i].role == "developer")) ++i;
