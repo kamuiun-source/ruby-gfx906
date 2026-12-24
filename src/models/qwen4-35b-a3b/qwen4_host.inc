@@ -24,6 +24,8 @@ static int q4_hc_dm() { static const int m = getenv("G9_HC_DM") ? std::max(1, st
 #include "qwen4_verify16_hc.inc"
 #include "qwen4_hc_bf16.inc"
 #include "qwen4_hc_q8_up_share.inc"
+#include "qwen4_hc_match_mode.inc"
+#include "qwen4_hc_match_up.inc"
 
 void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo) {
     const QwenConfig & c = c_;
@@ -31,7 +33,9 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
     const std::string dn = p + (inject ? "down_inject.weight" : "down.weight");
     const DevMat & Wd = M(dn), & Wu = M(p + "up.weight");
     const int NL = (int) Wd.L.N;   // rank (+ hc inject rows)
-    static const bool slow = getenv("G9_HC_SLOW") != nullptr;   // A/B: the 8-launch mixer
+    static const bool force_slow = getenv("G9_HC_SLOW") != nullptr;   // A/B: the 8-launch mixer
+    bool slow = force_slow;
+#include "qwen4_hc_match.inc"
     if (!slow && q4_hc_fuse() && q4_hc_bf16(p, Wd, Wu, R, nt, inject, bo)) return;
     if (!slow && q4_hc_fuse() && nt <= mv_cols_ && E == Q4_E && c.hc == Q4_HC && RK == Q4_RK && NL == RK + (inject ? c.hc : 0) &&
         Wd.L.type == GGML_TYPE_Q8_0 && Wu.L.type == GGML_TYPE_Q8_0 && !Wd.L.row && !Wu.L.row && Wd.L.K == HW && Wd.L.nsb_full == HW / 64 &&

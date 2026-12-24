@@ -14,11 +14,12 @@
 
 using namespace g9;
 #include "g9-verify-wide.inc"
+#include "g9-verify-hc.inc"
 
 int main(int argc, char **argv) try {
     const bool shared = argc >= 4 && !std::strcmp(argv[3], "--check-shared");
     if ((argc != 5 && argc != 6) || (!shared && std::strcmp(argv[3], "--write") && std::strcmp(argv[3], "--check"))) {
-        std::fprintf(stderr, "usage: g9-verify8 MODEL MTP --write|--check|--check-shared FILE [12|16|pairs]\n");
+        std::fprintf(stderr, "usage: g9-verify8 MODEL MTP --write|--check|--check-shared FILE [12|16|pairs|hc]\n");
         return 2;
     }
     const bool write = !std::strcmp(argv[3], "--write");
@@ -34,6 +35,7 @@ int main(int argc, char **argv) try {
     o.kv_q8 = o.load_mtp = true;
     o.mtp_path = argv[2];
     Qwen35 m(f, mc.qwen, o);
+    if (argc == 6 && !std::strcmp(argv[5], "hc")) return verify_hc(m, file, write);
     if (!m.enable_verify_batch()) throw std::runtime_error("packed verification unavailable");
     std::array<int, 4> past{};
     for (int slot = 0; slot < 4; ++slot) {
