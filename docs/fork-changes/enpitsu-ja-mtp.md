@@ -19,7 +19,7 @@ curl -fsS http://127.0.0.1:18083/slots
 - 共通の build/ と scripts/local.env の G9_IMAGE を使う。共有NVMeの AI/share/llm_models を読み取り専用でマウントする。停止は `docker stop ruby-merge-test`。既存コンテナを起動スクリプトから停止・削除しない。
 - API は OpenCode 用 `http://127.0.0.1:18081/v1` と検証用 `http://127.0.0.1:18083/v1`、モデルIDは `Qwen4-35B-A3B-Enpitsu-JA`。UD-Q4_K_XL、分離PLE、FP16 Vision、LoRAなし。起動時に `--slots 4 --ctx 32768 --kv q8_0` を指定する。各スロットで入力・生成合わせて32768トークン。通常のスロット別KV再利用を使用する。
 - 起動時に `--mtp 4` と `--mtp-file /models/shared/Qwen4-35B-A3B/mtp/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf` を指定。ヘッド既定の gap 4、ドラフト語彙65536を使用する。G9_SPEC_ADAPT=0、G9_LOOKUP=0。gapによる打ち切りは有効なので毎回4候補とは限らない。DFlash2は両実装ともロードしない。
-- 温度、思考の指定はリクエスト側で行う。下表の温度0.4と思考オンは計測条件。[OpenCode共通KV](opencode-prefix.md)と[画像分析のディスクKV](qwen4-image-prefix.md)を使用する。以下の短文比較は変更前の8192 × 2、ディスクKVなし。
+- 常用起動は[HCモード7・思考High](qwen4-hc-match-slow.md)が既定。温度、思考の指定はリクエスト側で行う。下表の温度0.4と思考オンは計測条件。[OpenCode共通KV](opencode-prefix.md)と[画像分析のディスクKV](qwen4-image-prefix.md)を使用する。以下の短文比較は変更前の8192 × 2、ディスクKVなし。
 
 ## 2026-12-23 以降の2並列
 
