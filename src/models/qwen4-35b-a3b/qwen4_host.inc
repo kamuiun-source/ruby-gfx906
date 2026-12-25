@@ -26,6 +26,8 @@ static int q4_hc_dm() { static const int m = getenv("G9_HC_DM") ? std::max(1, st
 #include "qwen4_hc_q8_up_share.inc"
 #include "qwen4_hc_match_mode.inc"
 #include "qwen4_hc_match_up.inc"
+#include "qwen4_hc_match_down.inc"
+#include "qwen4_hc_match_norm.inc"
 
 void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo) {
     const QwenConfig & c = c_;
